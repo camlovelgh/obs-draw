@@ -1,5 +1,6 @@
 #include "draw-dock.hpp"
 #include "draw-source.h"
+#include "magnifier-utils.hpp"
 #include "name-dialog.hpp"
 #include "obs-websocket-api.h"
 #include "version.h"
@@ -8,15 +9,21 @@
 #include <QColorDialog>
 #include <QDesktopServices>
 #include <QFileDialog>
+#include <QFont>
+#include <QFontMetrics>
 #include <QGuiApplication>
+#include <QImage>
 #include <QMainWindow>
 #include <QMenu>
 #include <QPainter>
 #include <QPainterPath>
+#include <QPolygonF>
 #include <QPushButton>
 #include <QVBoxLayout>
 #include <QWidgetAction>
 #include <util/platform.h>
+#include <algorithm>
+#include <cmath>
 #ifdef _WIN32
 #include <windows.h>
 #endif
@@ -207,8 +214,23 @@ DrawDock::DrawDock(QWidget *_parent) : QFrame(_parent), eventFilter(BuildEventFi
 	gs_vertex2f(1.0f, 0.0f);
 	gs_vertex2f(1.0f, 1.0f);
 	box = gs_render_save();
+	char *magnifierEffectPath = obs_module_file("effects/magnifier.effect");
+	magnifierEffect = gs_effect_create_from_file(magnifierEffectPath, nullptr);
+	bfree(magnifierEffectPath);
+	if (magnifierEffect) {
+		magnifierImageParam = gs_effect_get_param_by_name(magnifierEffect, "image");
+		magnifierMaskParam = gs_effect_get_param_by_name(magnifierEffect, "mask_image");
+		magnifierCenterParam = gs_effect_get_param_by_name(magnifierEffect, "center");
+		magnifierRegionMinParam = gs_effect_get_param_by_name(magnifierEffect, "region_min");
+		magnifierRegionMaxParam = gs_effect_get_param_by_name(magnifierEffect, "region_max");
+		magnifierCanvasSizeParam = gs_effect_get_param_by_name(magnifierEffect, "canvas_size");
+		magnifierFactorParam = gs_effect_get_param_by_name(magnifierEffect, "magnification");
+		magnifierShapeParam = gs_effect_get_param_by_name(magnifierEffect, "shape_type");
+	}
 
 	obs_leave_graphics();
+	obs_add_tick_callback(MagnifierTick, this);
+	obs_add_main_rendered_callback(DrawMagnifierOutput, this);
 
 	const auto path = obs_module_config_path("config.json");
 	config = obs_data_create_from_json_file_safe(path, "bak");
@@ -219,6 +241,7 @@ DrawDock::DrawDock(QWidget *_parent) : QFrame(_parent), eventFilter(BuildEventFi
 
 	signal_handler_t *sh = obs_get_signal_handler();
 	signal_handler_connect(sh, "source_create", source_create, this);
+	signal_handler_connect(sh, "source_transition_start", source_transition_start, this);
 	signal_handler_connect(sh, "video_reset", video_reset, this);
 
 	toolbar = new QToolBar();
@@ -651,6 +674,19 @@ DrawDock::DrawDock(QWidget *_parent) : QFrame(_parent), eventFilter(BuildEventFi
 	obs_data_array_release(show_hotkeys);
 	obs_data_array_release(hide_hotkeys);
 
+	magnifierToggleHotkey = obs_hotkey_register_frontend(
+		"draw_magnifier_toggle", obs_module_text("DrawMagnifierToggle"), magnifier_toggle_hotkey, this);
+	if (obs_data_array_t *magToggleHotkeys = obs_data_get_array(config, "magnifier_toggle_hotkey")) {
+		obs_hotkey_load(magnifierToggleHotkey, magToggleHotkeys);
+		obs_data_array_release(magToggleHotkeys);
+	}
+	magnifierShapeHotkey = obs_hotkey_register_frontend(
+		"draw_magnifier_shape_next", obs_module_text("DrawMagnifierNextShape"), magnifier_shape_hotkey, this);
+	if (obs_data_array_t *magShapeHotkeys = obs_data_get_array(config, "magnifier_shape_hotkey")) {
+		obs_hotkey_load(magnifierShapeHotkey, magShapeHotkeys);
+		obs_data_array_release(magShapeHotkeys);
+	}
+
 	obs_data_array_t *tools = obs_data_get_array(config, "tools");
 	auto count = obs_data_array_count(tools);
 	for (size_t i = 0; i < count; i++) {
@@ -684,6 +720,120 @@ DrawDock::DrawDock(QWidget *_parent) : QFrame(_parent), eventFilter(BuildEventFi
 			   QVariant(TOOL_SELECT_ELLIPSE));
 	toolCombo->addItem(CreateToolIcon(demoColor, TOOL_STAMP), obs_module_text("Stamp"), QVariant(TOOL_STAMP));
 	toolCombo->addItem(CreateToolIcon(demoColor, TOOL_IMAGE), obs_module_text("Image"), QVariant(TOOL_IMAGE));
+
+	magnifierAction = toolbar->addAction(QString::fromUtf8(obs_module_text("Magnifier")));
+	magnifierAction->setCheckable(true);
+	magnifierAction->setToolTip(QString::fromUtf8(obs_module_text("MagnifierTooltip")));
+	connect(magnifierAction, &QAction::toggled, [this](bool enabled) {
+		magnifierSelecting = enabled;
+		magnifierDragging = false;
+		magnifierDragMode = MAGNIFIER_DRAG_NONE;
+		magnifierDraftRegion = QRect();
+		magnifierFreehandDraftPoints.clear();
+		hasMagnifierRegion = false;
+		magnifierRegion = QRect();
+		magnifierFreehandNormPoints.clear();
+		if (enabled) {
+			magnifierZoom.store(1.0f);
+			magnifierTargetZoom.store(1.0f);
+			preview->setCursor(Qt::CrossCursor);
+			UpdateMagnifierBadgeTexture();
+			if (draw_source) {
+				obs_mouse_event leaveEvent = {};
+				obs_source_send_mouse_move(draw_source, &leaveEvent, true);
+			}
+		} else {
+			preview->unsetCursor();
+			magnifierZoomSpeed.store((float)zoomSpeedSpin->value());
+			magnifierTargetZoom.store(1.0f);
+		}
+		preview->update();
+	});
+	magnifierShapeCombo = new QComboBox;
+	magnifierShapeCombo->addItem(QString::fromUtf8(obs_module_text("MagnifierRectangle")),
+				     int(MAGNIFIER_SHAPE_RECTANGLE));
+	magnifierShapeCombo->addItem(QString::fromUtf8(obs_module_text("MagnifierRoundedRect")),
+				     int(MAGNIFIER_SHAPE_ROUNDED_RECT));
+	magnifierShapeCombo->addItem(QString::fromUtf8(obs_module_text("MagnifierCircle")),
+				     int(MAGNIFIER_SHAPE_CIRCLE));
+	magnifierShapeCombo->addItem(QString::fromUtf8(obs_module_text("MagnifierEllipse")),
+				     int(MAGNIFIER_SHAPE_ELLIPSE));
+	magnifierShapeCombo->addItem(QString::fromUtf8(obs_module_text("MagnifierCapsule")),
+				     int(MAGNIFIER_SHAPE_CAPSULE));
+	magnifierShapeCombo->addItem(QString::fromUtf8(obs_module_text("MagnifierDiamond")),
+				     int(MAGNIFIER_SHAPE_DIAMOND));
+	magnifierShapeCombo->addItem(QString::fromUtf8(obs_module_text("MagnifierHexagon")),
+				     int(MAGNIFIER_SHAPE_HEXAGON));
+	magnifierShapeCombo->addItem(QString::fromUtf8(obs_module_text("MagnifierFreehand")),
+				     int(MAGNIFIER_SHAPE_FREEHAND));
+	magnifierShapeCombo->setToolTip(QString::fromUtf8(obs_module_text("MagnifierShapeTooltip")));
+	int initialShape = MAGNIFIER_SHAPE_RECTANGLE;
+	if (config && obs_data_has_user_value(config, "magnifier_shape")) {
+		initialShape = ClampMagnifierShape((int)obs_data_get_int(config, "magnifier_shape"));
+	} else if (config && obs_data_has_user_value(config, "magnifier_ellipse")) {
+		initialShape = obs_data_get_bool(config, "magnifier_ellipse") ? MAGNIFIER_SHAPE_ELLIPSE
+									      : MAGNIFIER_SHAPE_RECTANGLE;
+	}
+	magnifierShapeCombo->setCurrentIndex(initialShape);
+	magnifierShapeType.store(initialShape);
+	toolbar->addWidget(magnifierShapeCombo);
+	connect(magnifierShapeCombo, &QComboBox::currentIndexChanged, [this](int) {
+		const int shape = ClampMagnifierShape(magnifierShapeCombo->currentData().toInt());
+		magnifierShapeType.store(shape);
+		if (config)
+			obs_data_set_int(config, "magnifier_shape", shape);
+		if (shape == MAGNIFIER_SHAPE_FREEHAND && magnifierFreehandNormPoints.size() < 3 && hasMagnifierRegion) {
+			magnifierFreehandNormPoints = {QPointF(0.0, 0.0), QPointF(1.0, 0.0), QPointF(1.0, 1.0),
+						       QPointF(0.0, 1.0)};
+			RebuildFreehandMaskTexture();
+		}
+		UpdateMagnifierBadgeTexture();
+		UpdateMagnifierOutput();
+		preview->update();
+	});
+	magnificationSpin = new QDoubleSpinBox;
+	magnificationSpin->setRange(1.0, 8.0);
+	magnificationSpin->setSingleStep(0.25);
+	const double initialMagnification =
+		(config && obs_data_has_user_value(config, "magnifier_factor"))
+			? std::clamp(obs_data_get_double(config, "magnifier_factor"), 1.0, 8.0)
+			: 2.0;
+	magnificationSpin->setValue(initialMagnification);
+	magnificationSpin->setSuffix(QString::fromUtf8(obs_module_text("MagnificationSuffix")));
+	magnificationSpin->setToolTip(QString::fromUtf8(obs_module_text("MagnificationTooltip")));
+	toolbar->addWidget(magnificationSpin);
+	connect(magnificationSpin, &QDoubleSpinBox::valueChanged, [this](double value) {
+		if (config)
+			obs_data_set_double(config, "magnifier_factor", value);
+		UpdateMagnifierBadgeTexture();
+		UpdateMagnifierOutput();
+		preview->update();
+	});
+	zoomSpeedSpin = new QDoubleSpinBox;
+	zoomSpeedSpin->setRange(0.25, 12.0);
+	zoomSpeedSpin->setSingleStep(0.25);
+	const double initialZoomSpeed =
+		(config && obs_data_has_user_value(config, "magnifier_zoom_speed"))
+			? std::clamp(obs_data_get_double(config, "magnifier_zoom_speed"), 0.25, 12.0)
+			: 2.0;
+	zoomSpeedSpin->setValue(initialZoomSpeed);
+	magnifierZoomSpeed.store((float)initialZoomSpeed);
+	zoomSpeedSpin->setSuffix(QString::fromUtf8(obs_module_text("ZoomSpeedSuffix")));
+	zoomSpeedSpin->setToolTip(QString::fromUtf8(obs_module_text("ZoomSpeedTooltip")));
+	toolbar->addWidget(zoomSpeedSpin);
+	connect(zoomSpeedSpin, &QDoubleSpinBox::valueChanged, [this](double value) {
+		magnifierZoomSpeed.store((float)value);
+		if (config)
+			obs_data_set_double(config, "magnifier_zoom_speed", value);
+	});
+	magnifierTransitionAction =
+		toolbar->addAction(QString::fromUtf8(obs_module_text("MagnifierTransition")), [this] {
+			ResetMagnifierImmediateForTransition();
+			if (obs_frontend_preview_program_mode_active())
+				obs_frontend_preview_program_trigger_transition();
+		});
+	magnifierTransitionAction->setToolTip(QString::fromUtf8(obs_module_text("MagnifierTransitionTooltip")));
+	magnifierTransitionAction->setVisible(obs_frontend_preview_program_mode_active());
 
 	connect(toolCombo, &QComboBox::currentIndexChanged, [this] {
 		int tool = toolCombo->currentData().toInt();
@@ -891,11 +1041,25 @@ DrawDock::DrawDock(QWidget *_parent) : QFrame(_parent), eventFilter(BuildEventFi
 
 DrawDock::~DrawDock()
 {
+	obs_frontend_remove_event_callback(frontend_event, this);
+	obs_remove_tick_callback(MagnifierTick, this);
+	obs_remove_main_rendered_callback(DrawMagnifierOutput, this);
+	if (signal_handler_t *sh = obs_get_signal_handler()) {
+		signal_handler_disconnect(sh, "source_create", source_create, this);
+		signal_handler_disconnect(sh, "source_transition_start", source_transition_start, this);
+		signal_handler_disconnect(sh, "video_reset", video_reset, this);
+	}
 	if (clearHotkey != OBS_INVALID_HOTKEY_ID) {
 		obs_hotkey_unregister(clearHotkey);
 	}
 	if (showHideHotkey != OBS_INVALID_HOTKEY_PAIR_ID) {
 		obs_hotkey_pair_unregister(showHideHotkey);
+	}
+	if (magnifierToggleHotkey != OBS_INVALID_HOTKEY_ID) {
+		obs_hotkey_unregister(magnifierToggleHotkey);
+	}
+	if (magnifierShapeHotkey != OBS_INVALID_HOTKEY_ID) {
+		obs_hotkey_unregister(magnifierShapeHotkey);
 	}
 	for (auto i = favoriteToolHotkeys.begin(); i != favoriteToolHotkeys.end(); i++) {
 		obs_hotkey_unregister(i->first);
@@ -905,6 +1069,14 @@ DrawDock::~DrawDock()
 	delete eventFilter;
 	obs_enter_graphics();
 	gs_vertexbuffer_destroy(box);
+	if (magnifierEffect)
+		gs_effect_destroy(magnifierEffect);
+	if (magnifierSourceTexture)
+		gs_texture_destroy(magnifierSourceTexture);
+	if (magnifierMaskTexture)
+		gs_texture_destroy(magnifierMaskTexture);
+	if (magnifierBadgeTexture)
+		gs_texture_destroy(magnifierBadgeTexture);
 	obs_leave_graphics();
 	obs_data_release(config);
 }
@@ -931,6 +1103,257 @@ static inline void GetScaleAndCenterPos(int baseCX, int baseCY, int windowCX, in
 	y = windowCY / 2 - newCY / 2;
 }
 
+void DrawDock::GetCanvasDimensions(uint32_t &width, uint32_t &height) const
+{
+	struct obs_video_info ovi = {};
+	if (obs_get_video_info(&ovi) && ovi.base_width > 0 && ovi.base_height > 0) {
+		width = ovi.base_width;
+		height = ovi.base_height;
+		return;
+	}
+	obs_source_t *programScene = obs_frontend_get_current_scene();
+	if (programScene) {
+		const uint32_t sceneW = obs_source_get_width(programScene);
+		const uint32_t sceneH = obs_source_get_height(programScene);
+		obs_source_release(programScene);
+		if (sceneW > 0 && sceneH > 0) {
+			width = sceneW;
+			height = sceneH;
+			return;
+		}
+	}
+	width = draw_source ? obs_source_get_width(draw_source) : 0;
+	height = draw_source ? obs_source_get_height(draw_source) : 0;
+	if (!width)
+		width = 1;
+	if (!height)
+		height = 1;
+}
+
+bool DrawDock::GetMagnifierRelativeXY(int mouseX, int mouseY, int &relX, int &relY, bool clampToBounds)
+{
+	const float pixelRatio = preview->devicePixelRatioF();
+	const float mouseXscaled = float(mouseX) * pixelRatio;
+	const float mouseYscaled = float(mouseY) * pixelRatio;
+	const QSize size = preview->size() * pixelRatio;
+	if (size.width() <= 0 || size.height() <= 0)
+		return false;
+
+	uint32_t sourceCX = 1;
+	uint32_t sourceCY = 1;
+	GetCanvasDimensions(sourceCX, sourceCY);
+
+	int centerX = 0;
+	int centerY = 0;
+	float scale = 1.0f;
+	GetScaleAndCenterPos(int(sourceCX), int(sourceCY), size.width(), size.height(), centerX, centerY, scale);
+
+	const float newCX = scale * float(sourceCX);
+	const float newCY = scale * float(sourceCY);
+	const float extraCx = (zoom - 1.0f) * newCX;
+	const float extraCy = (zoom - 1.0f) * newCY;
+	const float vpX = float(centerX) - extraCx * scrollX;
+	const float vpY = float(centerY) - extraCy * scrollY;
+	const float effectiveScale = (std::max)(scale * zoom, 0.0001f);
+
+	const float rawX = (mouseXscaled - vpX) / effectiveScale;
+	const float rawY = (mouseYscaled - vpY) / effectiveScale;
+	const int ix = int(std::lround(rawX));
+	const int iy = int(std::lround(rawY));
+
+	if (clampToBounds) {
+		relX = ClampMagnifierCoord(ix, 0, int(sourceCX));
+		relY = ClampMagnifierCoord(iy, 0, int(sourceCY));
+		return true;
+	}
+
+	if (rawX < 0.0f || rawX > float(sourceCX) || rawY < 0.0f || rawY > float(sourceCY))
+		return false;
+
+	relX = ClampMagnifierCoord(ix, 0, int(sourceCX));
+	relY = ClampMagnifierCoord(iy, 0, int(sourceCY));
+	return true;
+}
+
+int DrawDock::GetMagnifierHandleTolerance() const
+{
+	const float pixelRatio = preview->devicePixelRatioF();
+	const QSize size = preview->size() * pixelRatio;
+	if (size.width() <= 0 || size.height() <= 0)
+		return 12;
+
+	uint32_t sourceCX = 1;
+	uint32_t sourceCY = 1;
+	GetCanvasDimensions(sourceCX, sourceCY);
+
+	int centerX = 0;
+	int centerY = 0;
+	float scale = 1.0f;
+	GetScaleAndCenterPos(int(sourceCX), int(sourceCY), size.width(), size.height(), centerX, centerY, scale);
+	const float effectiveScale = (std::max)(scale * zoom, 0.001f);
+	return (std::max)(int(std::lround((9.0f * pixelRatio) / effectiveScale)), 4);
+}
+
+void DrawDock::UpdateMagnifierHoverCursor(int sourceX, int sourceY, bool inBounds)
+{
+	if (!magnifierSelecting) {
+		preview->unsetCursor();
+		return;
+	}
+	if (!inBounds || !hasMagnifierRegion) {
+		preview->setCursor(Qt::CrossCursor);
+		return;
+	}
+	const MagnifierRect rect{magnifierRegion.left(), magnifierRegion.top(),
+				 magnifierRegion.left() + magnifierRegion.width(),
+				 magnifierRegion.top() + magnifierRegion.height()};
+	const MagnifierDragMode mode = HitTestMagnifierRegion(rect, sourceX, sourceY, GetMagnifierHandleTolerance());
+	switch (mode) {
+	case MAGNIFIER_DRAG_RESIZE_TL:
+	case MAGNIFIER_DRAG_RESIZE_BR:
+		preview->setCursor(Qt::SizeFDiagCursor);
+		break;
+	case MAGNIFIER_DRAG_RESIZE_TR:
+	case MAGNIFIER_DRAG_RESIZE_BL:
+		preview->setCursor(Qt::SizeBDiagCursor);
+		break;
+	case MAGNIFIER_DRAG_RESIZE_T:
+	case MAGNIFIER_DRAG_RESIZE_B:
+		preview->setCursor(Qt::SizeVerCursor);
+		break;
+	case MAGNIFIER_DRAG_RESIZE_L:
+	case MAGNIFIER_DRAG_RESIZE_R:
+		preview->setCursor(Qt::SizeHorCursor);
+		break;
+	case MAGNIFIER_DRAG_MOVE:
+		preview->setCursor(Qt::SizeAllCursor);
+		break;
+	default:
+		preview->setCursor(Qt::CrossCursor);
+		break;
+	}
+}
+
+void DrawDock::RebuildFreehandMaskTexture()
+{
+	if (magnifierFreehandNormPoints.size() < 3)
+		return;
+
+	constexpr int kMaskSize = 512;
+	QImage img(kMaskSize, kMaskSize, QImage::Format_RGBA8888);
+	img.fill(Qt::transparent);
+
+	QPainter painter(&img);
+	painter.setRenderHint(QPainter::Antialiasing, true);
+	QPainterPath path;
+	path.moveTo(magnifierFreehandNormPoints[0].x() * kMaskSize, magnifierFreehandNormPoints[0].y() * kMaskSize);
+	for (size_t i = 1; i < magnifierFreehandNormPoints.size(); ++i) {
+		path.lineTo(magnifierFreehandNormPoints[i].x() * kMaskSize,
+			    magnifierFreehandNormPoints[i].y() * kMaskSize);
+	}
+	path.closeSubpath();
+	painter.fillPath(path, QColor(255, 255, 255, 255));
+	painter.end();
+
+	const uint8_t *bits = img.constBits();
+	obs_enter_graphics();
+	if (magnifierMaskTexture)
+		gs_texture_destroy(magnifierMaskTexture);
+	magnifierMaskTexture = gs_texture_create(kMaskSize, kMaskSize, GS_RGBA, 1, &bits, 0);
+	obs_leave_graphics();
+}
+
+void DrawDock::UpdateMagnifierBadgeTexture()
+{
+	if (!magnifierShapeCombo || !magnificationSpin)
+		return;
+
+	const QString badgeText =
+		QString("%1 · %2%3")
+			.arg(magnifierShapeCombo->currentText(),
+			     QString::number(magnificationSpin->value(), 'f', 2),
+			     QString::fromUtf8(obs_module_text("MagnificationSuffix")));
+
+	if (magnifierBadgeTexture && magnifierBadgeCachedText == badgeText)
+		return;
+
+	QFont font;
+	font.setPixelSize(18);
+	font.setBold(true);
+	QFontMetrics fm(font);
+	const int bw = (std::max)(fm.horizontalAdvance(badgeText) + 22, 64);
+	const int bh = 30;
+
+	QImage img(bw, bh, QImage::Format_RGBA8888_Premultiplied);
+	img.fill(Qt::transparent);
+
+	QPainter painter(&img);
+	painter.setRenderHint(QPainter::Antialiasing, true);
+	painter.setRenderHint(QPainter::TextAntialiasing, true);
+	painter.setPen(QPen(QColor(255, 95, 25, 240), 2.0));
+	painter.setBrush(QColor(18, 18, 22, 220));
+	painter.drawRoundedRect(QRectF(1.0, 1.0, bw - 2.0, bh - 2.0), 6.0, 6.0);
+	painter.setFont(font);
+	painter.setPen(QColor(255, 255, 255, 255));
+	painter.drawText(QRect(0, 0, bw, bh), Qt::AlignCenter, badgeText);
+	painter.end();
+
+	const uint8_t *bits = img.constBits();
+	obs_enter_graphics();
+	if (magnifierBadgeTexture)
+		gs_texture_destroy(magnifierBadgeTexture);
+	magnifierBadgeTexture = gs_texture_create(uint32_t(bw), uint32_t(bh), GS_RGBA, 1, &bits, 0);
+	magnifierBadgeWidth = uint32_t(bw);
+	magnifierBadgeHeight = uint32_t(bh);
+	magnifierBadgeCachedText = badgeText;
+	obs_leave_graphics();
+}
+
+void DrawDock::ResetMagnifierImmediateForTransition()
+{
+	magnifierZoom.store(1.0f);
+	magnifierTargetZoom.store(1.0f);
+	magnifierUnzoomedValid = false;
+
+	magnifierDragging = false;
+	magnifierDragMode = MAGNIFIER_DRAG_NONE;
+	hasMagnifierRegion = false;
+	magnifierRegion = QRect();
+	magnifierDraftRegion = QRect();
+	magnifierFreehandDraftPoints.clear();
+	magnifierFreehandNormPoints.clear();
+
+	if (magnifierAction && magnifierAction->isChecked()) {
+		magnifierAction->blockSignals(true);
+		magnifierAction->setChecked(false);
+		magnifierAction->blockSignals(false);
+	}
+	magnifierSelecting = false;
+	if (preview) {
+		preview->unsetCursor();
+		preview->update();
+	}
+}
+
+void DrawDock::SyncMagnifierCanvasSize(uint32_t width, uint32_t height)
+{
+	if (!width || !height)
+		return;
+	if (hasMagnifierRegion && magnifierCanvasWidth > 0 && magnifierCanvasHeight > 0 &&
+	    (magnifierCanvasWidth != width || magnifierCanvasHeight != height)) {
+		MagnifierRect prevRect{magnifierRegion.left(), magnifierRegion.top(),
+				       magnifierRegion.left() + magnifierRegion.width(),
+				       magnifierRegion.top() + magnifierRegion.height()};
+		const MagnifierRect scaled =
+			ScaleMagnifierRect(prevRect, magnifierCanvasWidth, magnifierCanvasHeight, width, height);
+		magnifierRegion = QRect(scaled.left, scaled.top, scaled.width(), scaled.height());
+	}
+	magnifierCanvasWidth = width;
+	magnifierCanvasHeight = height;
+	if (hasMagnifierRegion && magnifierAction && magnifierAction->isChecked())
+		UpdateMagnifierOutput();
+}
+
 void DrawDock::DrawPreview(void *data, uint32_t cx, uint32_t cy)
 {
 	DrawDock *window = static_cast<DrawDock *>(data);
@@ -938,19 +1361,9 @@ void DrawDock::DrawPreview(void *data, uint32_t cx, uint32_t cy)
 		return;
 	}
 
-	gs_viewport_push();
-	gs_projection_push();
-
-	gs_texture_t *tex = obs_get_main_texture();
-
-	uint32_t sourceCX = gs_texture_get_width(tex);
-	if (sourceCX <= 0) {
-		sourceCX = 1;
-	}
-	uint32_t sourceCY = gs_texture_get_height(tex);
-	if (sourceCY <= 0) {
-		sourceCY = 1;
-	}
+	uint32_t sourceCX = 1;
+	uint32_t sourceCY = 1;
+	window->GetCanvasDimensions(sourceCX, sourceCY);
 
 	int x, y;
 	float scale;
@@ -966,6 +1379,7 @@ void DrawDock::DrawPreview(void *data, uint32_t cx, uint32_t cy)
 	int newCy = newCY * window->zoom;
 	x -= extraCx * window->scrollX;
 	y -= extraCy * window->scrollY;
+
 	gs_viewport_push();
 	gs_projection_push();
 
@@ -977,9 +1391,393 @@ void DrawDock::DrawPreview(void *data, uint32_t cx, uint32_t cy)
 
 	gs_ortho(0.0f, float(sourceCX), 0.0f, float(sourceCY), -100.0f, 100.0f);
 	gs_set_viewport(x, y, newCx, newCy);
-	obs_render_main_texture();
+
+	const bool useUnzoomedSnapshot = window->magnifierUnzoomedValid && window->magnifierZoom.load() > 1.001f &&
+					 window->magnifierSourceTexture &&
+					 gs_texture_get_width(window->magnifierSourceTexture) == sourceCX &&
+					 gs_texture_get_height(window->magnifierSourceTexture) == sourceCY;
+	if (useUnzoomedSnapshot) {
+		const bool prevFbSrgb = gs_framebuffer_srgb_enabled();
+		gs_enable_framebuffer_srgb(true);
+		gs_effect_t *defaultEffect = obs_get_base_effect(OBS_EFFECT_DEFAULT);
+		gs_eparam_t *imageParam = gs_effect_get_param_by_name(defaultEffect, "image");
+		gs_eparam_t *multParam = gs_effect_get_param_by_name(defaultEffect, "multiplier");
+		gs_effect_set_texture_srgb(imageParam, window->magnifierSourceTexture);
+		if (multParam)
+			gs_effect_set_float(multParam, 1.0f);
+		gs_blend_state_push();
+		gs_blend_function_separate(GS_BLEND_ONE, GS_BLEND_INVSRCALPHA, GS_BLEND_ONE, GS_BLEND_INVSRCALPHA);
+		while (gs_effect_loop(defaultEffect, "Draw"))
+			gs_draw_sprite(window->magnifierSourceTexture, 0, sourceCX, sourceCY);
+		gs_blend_state_pop();
+		gs_enable_framebuffer_srgb(prevFbSrgb);
+	} else if (obs_get_main_texture()) {
+		obs_render_main_texture();
+	} else {
+		obs_source_t *programScene = obs_frontend_get_current_scene();
+		if (programScene) {
+			obs_source_video_render(programScene);
+			obs_source_release(programScene);
+		}
+		if (window->draw_source)
+			obs_source_video_render(window->draw_source);
+	}
+
+	QRect activeGuideRegion;
+	const int shapeType = window->magnifierShapeCombo
+				      ? ClampMagnifierShape(window->magnifierShapeCombo->currentData().toInt())
+				      : MAGNIFIER_SHAPE_RECTANGLE;
+	const bool isCreatingFreehand = window->magnifierDragging && window->magnifierDragMode == MAGNIFIER_DRAG_CREATE &&
+					shapeType == MAGNIFIER_SHAPE_FREEHAND &&
+					window->magnifierFreehandDraftPoints.size() >= 2;
+	if (window->magnifierAction && window->magnifierAction->isChecked()) {
+		if (window->magnifierDragging && window->magnifierDragMode == MAGNIFIER_DRAG_CREATE &&
+		    window->magnifierDraftRegion.width() >= 2 && window->magnifierDraftRegion.height() >= 2) {
+			activeGuideRegion = window->magnifierDraftRegion;
+		} else if (window->hasMagnifierRegion && window->magnifierRegion.width() >= 2 &&
+			   window->magnifierRegion.height() >= 2) {
+			activeGuideRegion = window->magnifierRegion;
+		}
+	}
+
+	auto drawThickOutline = [](const std::vector<QPointF> &pts, bool closed, float thickness) {
+		if (pts.size() < 2)
+			return;
+		const size_t segCount = closed ? pts.size() : (pts.size() - 1);
+		const float halfT = thickness * 0.5f;
+		gs_render_start(true);
+		for (size_t i = 0; i < segCount; ++i) {
+			const QPointF &p0 = pts[i];
+			const QPointF &p1 = pts[(i + 1) % pts.size()];
+			const float dx = float(p1.x() - p0.x());
+			const float dy = float(p1.y() - p0.y());
+			const float len = std::hypot(dx, dy);
+			if (len < 0.001f)
+				continue;
+			const float ux = dx / len;
+			const float uy = dy / len;
+			const float nx = -uy * halfT;
+			const float ny = ux * halfT;
+			const float ext = halfT * 0.4f;
+			const float ax = float(p0.x()) - ux * ext;
+			const float ay = float(p0.y()) - uy * ext;
+			const float bx = float(p1.x()) + ux * ext;
+			const float by = float(p1.y()) + uy * ext;
+
+			gs_vertex2f(ax + nx, ay + ny);
+			gs_vertex2f(ax - nx, ay - ny);
+			gs_vertex2f(bx + nx, by + ny);
+
+			gs_vertex2f(bx + nx, by + ny);
+			gs_vertex2f(ax - nx, ay - ny);
+			gs_vertex2f(bx - nx, by - ny);
+		}
+		gs_render_stop(GS_TRIS);
+	};
+
+	const float effectiveScale = (std::max)(scale * window->zoom, 0.001f);
+	const float border = (std::max)(2.5f / effectiveScale, 1.0f);
+
+	if (isCreatingFreehand || (activeGuideRegion.width() >= 2 && activeGuideRegion.height() >= 2)) {
+		gs_effect_t *solid = obs_get_base_effect(OBS_EFFECT_SOLID);
+		gs_eparam_t *color = gs_effect_get_param_by_name(solid, "color");
+		gs_technique_t *technique = gs_effect_get_technique(solid, "Solid");
+
+		const float left = float(activeGuideRegion.left());
+		const float top = float(activeGuideRegion.top());
+		const float right = float(activeGuideRegion.left() + activeGuideRegion.width());
+		const float bottom = float(activeGuideRegion.top() + activeGuideRegion.height());
+
+		gs_blend_state_push();
+		gs_blend_function(GS_BLEND_SRCALPHA, GS_BLEND_INVSRCALPHA);
+
+		// 1. Subtle outside dim overlay in dock when an active region exists
+		if (activeGuideRegion.width() >= 2 && activeGuideRegion.height() >= 2) {
+			vec4 dimColor;
+			vec4_set(&dimColor, 0.0f, 0.0f, 0.0f, 0.30f);
+			gs_effect_set_vec4(color, &dimColor);
+			gs_technique_begin(technique);
+			gs_technique_begin_pass(technique, 0);
+			gs_matrix_push();
+			gs_matrix_identity();
+			gs_load_vertexbuffer(window->box);
+			auto drawRectQuad = [](float rx, float ry, float rw, float rh) {
+				if (rw <= 0.0f || rh <= 0.0f)
+					return;
+				gs_matrix_push();
+				gs_matrix_translate3f(rx, ry, 0.0f);
+				gs_matrix_scale3f(rw, rh, 1.0f);
+				gs_draw(GS_TRISTRIP, 0, 0);
+				gs_matrix_pop();
+			};
+			drawRectQuad(0.0f, 0.0f, float(sourceCX), top);
+			drawRectQuad(0.0f, bottom, float(sourceCX), float(sourceCY) - bottom);
+			drawRectQuad(0.0f, top, left, bottom - top);
+			drawRectQuad(right, top, float(sourceCX) - right, bottom - top);
+			gs_load_vertexbuffer(nullptr);
+			gs_matrix_pop();
+			gs_technique_end_pass(technique);
+			gs_technique_end(technique);
+		}
+
+		// 2. Shape selection outline (dock-only)
+		vec4 selectionColor;
+		vec4_set(&selectionColor, 1.0f, 0.28f, 0.06f, 1.0f);
+		gs_effect_set_vec4(color, &selectionColor);
+		gs_technique_begin(technique);
+		gs_technique_begin_pass(technique, 0);
+		gs_matrix_push();
+		gs_matrix_identity();
+
+		if (isCreatingFreehand) {
+			std::vector<QPointF> pts;
+			pts.reserve(window->magnifierFreehandDraftPoints.size());
+			for (const QPoint &pt : window->magnifierFreehandDraftPoints)
+				pts.emplace_back(double(pt.x()), double(pt.y()));
+			drawThickOutline(pts, true, border);
+		} else {
+			const float centerX = (left + right) * 0.5f;
+			const float centerY = (top + bottom) * 0.5f;
+			const float halfW = (right - left) * 0.5f;
+			const float halfH = (bottom - top) * 0.5f;
+			constexpr float pi = 3.14159265358979323846f;
+			std::vector<QPointF> pts;
+
+			if (shapeType == MAGNIFIER_SHAPE_RECTANGLE) {
+				pts = {QPointF(left, top), QPointF(right, top), QPointF(right, bottom),
+				       QPointF(left, bottom)};
+			} else if (shapeType == MAGNIFIER_SHAPE_ROUNDED_RECT) {
+				const float r = (std::min)(halfW, halfH) * 0.28f;
+				const QPointF corners[4] = {
+					QPointF(right - r, bottom - r),
+					QPointF(left + r, bottom - r),
+					QPointF(left + r, top + r),
+					QPointF(right - r, top + r),
+				};
+				for (int c = 0; c < 4; ++c) {
+					const float baseAngle = float(c) * (pi * 0.5f);
+					for (int s = 0; s <= 12; ++s) {
+						const float a = baseAngle + (pi * 0.5f) * float(s) / 12.0f;
+						pts.emplace_back(corners[c].x() + r * std::cos(a),
+								 corners[c].y() + r * std::sin(a));
+					}
+				}
+			} else if (shapeType == MAGNIFIER_SHAPE_CIRCLE) {
+				const float r = (std::min)(halfW, halfH);
+				for (int i = 0; i < 96; ++i) {
+					const float a = 2.0f * pi * float(i) / 96.0f;
+					pts.emplace_back(centerX + r * std::cos(a), centerY + r * std::sin(a));
+				}
+			} else if (shapeType == MAGNIFIER_SHAPE_ELLIPSE) {
+				for (int i = 0; i < 96; ++i) {
+					const float a = 2.0f * pi * float(i) / 96.0f;
+					pts.emplace_back(centerX + halfW * std::cos(a), centerY + halfH * std::sin(a));
+				}
+			} else if (shapeType == MAGNIFIER_SHAPE_CAPSULE) {
+				if (halfW >= halfH) {
+					const float r = halfH;
+					const float leftCapX = left + r;
+					const float rightCapX = right - r;
+					for (int i = 0; i <= 40; ++i) {
+						const float a = -pi * 0.5f + pi * float(i) / 40.0f;
+						pts.emplace_back(rightCapX + r * std::cos(a),
+								 centerY + r * std::sin(a));
+					}
+					for (int i = 0; i <= 40; ++i) {
+						const float a = pi * 0.5f + pi * float(i) / 40.0f;
+						pts.emplace_back(leftCapX + r * std::cos(a),
+								 centerY + r * std::sin(a));
+					}
+				} else {
+					const float r = halfW;
+					const float topCapY = top + r;
+					const float bottomCapY = bottom - r;
+					for (int i = 0; i <= 40; ++i) {
+						const float a = pi * float(i) / 40.0f;
+						pts.emplace_back(centerX + r * std::cos(a),
+								 bottomCapY + r * std::sin(a));
+					}
+					for (int i = 0; i <= 40; ++i) {
+						const float a = pi + pi * float(i) / 40.0f;
+						pts.emplace_back(centerX + r * std::cos(a), topCapY + r * std::sin(a));
+					}
+				}
+			} else if (shapeType == MAGNIFIER_SHAPE_DIAMOND) {
+				pts = {QPointF(centerX, top), QPointF(right, centerY), QPointF(centerX, bottom),
+				       QPointF(left, centerY)};
+			} else if (shapeType == MAGNIFIER_SHAPE_HEXAGON) {
+				pts = {QPointF(left + halfW * 0.5f, top),    QPointF(right - halfW * 0.5f, top),
+				       QPointF(right, centerY),              QPointF(right - halfW * 0.5f, bottom),
+				       QPointF(left + halfW * 0.5f, bottom), QPointF(left, centerY)};
+			} else if (shapeType == MAGNIFIER_SHAPE_FREEHAND &&
+				   window->magnifierFreehandNormPoints.size() >= 3) {
+				const float w = right - left;
+				const float h = bottom - top;
+				pts.reserve(window->magnifierFreehandNormPoints.size());
+				for (const QPointF &np : window->magnifierFreehandNormPoints)
+					pts.emplace_back(left + np.x() * w, top + np.y() * h);
+			} else {
+				pts = {QPointF(left, top), QPointF(right, top), QPointF(right, bottom),
+				       QPointF(left, bottom)};
+			}
+			drawThickOutline(pts, true, border);
+
+			// 3. Resize handles on committed selection
+			if (window->hasMagnifierRegion &&
+			    !(window->magnifierDragging && window->magnifierDragMode == MAGNIFIER_DRAG_CREATE)) {
+				const float handleSize = (std::max)(7.0f / effectiveScale, border * 2.2f);
+				const float halfHandle = handleSize * 0.5f;
+				const QPointF handles[8] = {
+					QPointF(left, top),     QPointF(centerX, top),    QPointF(right, top),
+					QPointF(right, centerY), QPointF(right, bottom),   QPointF(centerX, bottom),
+					QPointF(left, bottom),  QPointF(left, centerY),
+				};
+				gs_load_vertexbuffer(window->box);
+				for (const QPointF &hp : handles) {
+					gs_matrix_push();
+					gs_matrix_translate3f(float(hp.x()) - halfHandle, float(hp.y()) - halfHandle,
+							      0.0f);
+					gs_matrix_scale3f(handleSize, handleSize, 1.0f);
+					gs_draw(GS_TRISTRIP, 0, 0);
+					gs_matrix_pop();
+				}
+				gs_load_vertexbuffer(nullptr);
+			}
+		}
+
+		gs_matrix_pop();
+		gs_technique_end_pass(technique);
+		gs_technique_end(technique);
+
+		// 4. Dock-only magnification & shape badge
+		if (window->magnifierBadgeTexture && activeGuideRegion.width() >= 2 &&
+		    activeGuideRegion.height() >= 2) {
+			const float badgeW = float(window->magnifierBadgeWidth) / effectiveScale;
+			const float badgeH = float(window->magnifierBadgeHeight) / effectiveScale;
+			const float pad = 5.0f / effectiveScale;
+			const float badgeX = std::clamp(left, 0.0f, (std::max)(0.0f, float(sourceCX) - badgeW));
+			const float badgeY = (top >= badgeH + pad) ? (top - badgeH - pad) : (top + pad);
+
+			gs_effect_t *defaultEffect = obs_get_base_effect(OBS_EFFECT_PREMULTIPLIED_ALPHA);
+			if (!defaultEffect)
+				defaultEffect = obs_get_base_effect(OBS_EFFECT_DEFAULT);
+			gs_eparam_t *imgParam = gs_effect_get_param_by_name(defaultEffect, "image");
+			gs_effect_set_texture(imgParam, window->magnifierBadgeTexture);
+			gs_blend_function(GS_BLEND_ONE, GS_BLEND_INVSRCALPHA);
+			gs_matrix_push();
+			gs_matrix_identity();
+			gs_matrix_translate3f(badgeX, badgeY, 0.0f);
+			gs_matrix_scale3f(badgeW / float(window->magnifierBadgeWidth),
+					  badgeH / float(window->magnifierBadgeHeight), 1.0f);
+			while (gs_effect_loop(defaultEffect, "Draw"))
+				gs_draw_sprite(window->magnifierBadgeTexture, 0, window->magnifierBadgeWidth,
+					       window->magnifierBadgeHeight);
+			gs_matrix_pop();
+		}
+
+		gs_blend_state_pop();
+	}
 
 	gs_set_linear_srgb(previous);
+	gs_projection_pop();
+	gs_viewport_pop();
+}
+
+void DrawDock::MagnifierTick(void *data, float seconds)
+{
+	auto *window = static_cast<DrawDock *>(data);
+	if (!window)
+		return;
+	const float current = window->magnifierZoom.load();
+	const float target = window->magnifierTargetZoom.load();
+	const float speed = window->magnifierZoomSpeed.load();
+	window->magnifierZoom.store(StepMagnifierZoom(current, target, speed, seconds));
+}
+
+void DrawDock::DrawMagnifierOutput(void *data)
+{
+	auto *window = static_cast<DrawDock *>(data);
+	if (!window || !window->magnifierEffect)
+		return;
+	const float magnification = window->magnifierZoom.load();
+	if (magnification <= 1.001f) {
+		window->magnifierUnzoomedValid = false;
+		return;
+	}
+
+	gs_texture_t *outputTexture = obs_get_main_texture();
+	if (!outputTexture || gs_get_render_target() != outputTexture)
+		return;
+	const uint32_t width = gs_texture_get_width(outputTexture);
+	const uint32_t height = gs_texture_get_height(outputTexture);
+	if (!width || !height)
+		return;
+
+	const enum gs_color_format format = gs_texture_get_color_format(outputTexture);
+	if (!window->magnifierSourceTexture || gs_texture_get_width(window->magnifierSourceTexture) != width ||
+	    gs_texture_get_height(window->magnifierSourceTexture) != height ||
+	    gs_texture_get_color_format(window->magnifierSourceTexture) != format) {
+		if (window->magnifierSourceTexture)
+			gs_texture_destroy(window->magnifierSourceTexture);
+		window->magnifierSourceTexture = gs_texture_create(width, height, format, 1, nullptr, 0);
+	}
+	if (!window->magnifierSourceTexture) {
+		window->magnifierUnzoomedValid = false;
+		return;
+	}
+
+	gs_copy_texture(window->magnifierSourceTexture, outputTexture);
+	window->magnifierUnzoomedValid = true;
+
+	struct vec2 center;
+	center.x = window->magnifierCenterX.load();
+	center.y = window->magnifierCenterY.load();
+	struct vec2 regionMin;
+	regionMin.x = window->magnifierMinX.load();
+	regionMin.y = window->magnifierMinY.load();
+	struct vec2 regionMax;
+	regionMax.x = window->magnifierMaxX.load();
+	regionMax.y = window->magnifierMaxY.load();
+	struct vec2 canvasSize;
+	canvasSize.x = float(width);
+	canvasSize.y = float(height);
+	int shapeType = window->magnifierShapeType.load();
+	if (shapeType == MAGNIFIER_SHAPE_FREEHAND && !window->magnifierMaskTexture)
+		shapeType = MAGNIFIER_SHAPE_RECTANGLE;
+
+	gs_viewport_push();
+	gs_projection_push();
+	gs_set_viewport(0, 0, width, height);
+	gs_ortho(0.0f, (float)width, 0.0f, (float)height, -100.0f, 100.0f);
+
+	const bool prevFbSrgb = gs_framebuffer_srgb_enabled();
+	gs_enable_framebuffer_srgb(true);
+	gs_blend_state_push();
+	gs_reset_blend_state();
+	gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
+
+	gs_effect_set_texture_srgb(window->magnifierImageParam, window->magnifierSourceTexture);
+	if (window->magnifierMaskParam) {
+		gs_effect_set_texture(window->magnifierMaskParam, window->magnifierMaskTexture
+									  ? window->magnifierMaskTexture
+									  : window->magnifierSourceTexture);
+	}
+	gs_effect_set_vec2(window->magnifierCenterParam, &center);
+	if (window->magnifierRegionMinParam)
+		gs_effect_set_vec2(window->magnifierRegionMinParam, &regionMin);
+	if (window->magnifierRegionMaxParam)
+		gs_effect_set_vec2(window->magnifierRegionMaxParam, &regionMax);
+	if (window->magnifierCanvasSizeParam)
+		gs_effect_set_vec2(window->magnifierCanvasSizeParam, &canvasSize);
+	gs_effect_set_float(window->magnifierFactorParam, magnification);
+	if (window->magnifierShapeParam)
+		gs_effect_set_int(window->magnifierShapeParam, shapeType);
+
+	while (gs_effect_loop(window->magnifierEffect, "Draw"))
+		gs_draw_sprite(window->magnifierSourceTexture, 0, width, height);
+
+	gs_blend_state_pop();
+	gs_enable_framebuffer_srgb(prevFbSrgb);
 	gs_projection_pop();
 	gs_viewport_pop();
 }
@@ -1169,6 +1967,138 @@ bool DrawDock::HandleMouseClickEvent(QMouseEvent *event)
 {
 	auto event_type = event->type();
 	const bool mouseUp = event_type == QEvent::MouseButtonRelease;
+	if (magnifierSelecting) {
+		if (!magnifierDragging && event->button() == Qt::LeftButton &&
+		    event->modifiers().testFlag(Qt::ControlModifier)) {
+			if (!mouseUp) {
+				scrollingFromX = event->pos().x();
+				scrollingFromY = event->pos().y();
+			}
+			return true;
+		}
+		if (event->button() != Qt::LeftButton || event_type == QEvent::MouseButtonDblClick) {
+			return true;
+		}
+		int sourceX = 0;
+		int sourceY = 0;
+		const int shape = magnifierShapeCombo ? ClampMagnifierShape(magnifierShapeCombo->currentData().toInt())
+						      : MAGNIFIER_SHAPE_RECTANGLE;
+		if (!mouseUp) {
+			if (GetMagnifierRelativeXY(event->pos().x(), event->pos().y(), sourceX, sourceY, false)) {
+				magnifierStart = QPoint(sourceX, sourceY);
+				magnifierDragMode = MAGNIFIER_DRAG_CREATE;
+				if (hasMagnifierRegion) {
+					const MagnifierRect cur{magnifierRegion.left(), magnifierRegion.top(),
+								magnifierRegion.left() + magnifierRegion.width(),
+								magnifierRegion.top() + magnifierRegion.height()};
+					magnifierDragMode =
+						HitTestMagnifierRegion(cur, sourceX, sourceY, GetMagnifierHandleTolerance());
+					magnifierDragInitialRect = magnifierRegion;
+				}
+				if (magnifierDragMode == MAGNIFIER_DRAG_CREATE) {
+					magnifierDraftRegion = QRect(sourceX, sourceY, 0, 0);
+					magnifierFreehandDraftPoints.clear();
+					if (shape == MAGNIFIER_SHAPE_FREEHAND)
+						magnifierFreehandDraftPoints.push_back(QPoint(sourceX, sourceY));
+				}
+				magnifierDragging = true;
+				UpdateMagnifierBadgeTexture();
+				preview->update();
+			}
+			return true;
+		}
+		if (magnifierDragging &&
+		    GetMagnifierRelativeXY(event->pos().x(), event->pos().y(), sourceX, sourceY, true)) {
+			uint32_t canvasW = 1;
+			uint32_t canvasH = 1;
+			GetCanvasDimensions(canvasW, canvasH);
+			const bool proportional =
+				event->modifiers().testFlag(Qt::ShiftModifier) || ShapeForcesProportional(shape);
+			if (magnifierDragMode == MAGNIFIER_DRAG_CREATE) {
+				if (shape == MAGNIFIER_SHAPE_FREEHAND) {
+					magnifierFreehandDraftPoints.push_back(QPoint(sourceX, sourceY));
+					if (magnifierFreehandDraftPoints.size() >= 3) {
+						int minX = magnifierFreehandDraftPoints[0].x();
+						int maxX = minX;
+						int minY = magnifierFreehandDraftPoints[0].y();
+						int maxY = minY;
+						for (const QPoint &pt : magnifierFreehandDraftPoints) {
+							minX = (std::min)(minX, pt.x());
+							maxX = (std::max)(maxX, pt.x());
+							minY = (std::min)(minY, pt.y());
+							maxY = (std::max)(maxY, pt.y());
+						}
+						const MagnifierRect bbox{minX, minY, maxX, maxY};
+						if (bbox.isValidSelection()) {
+							magnifierFreehandNormPoints.clear();
+							magnifierFreehandNormPoints.reserve(
+								magnifierFreehandDraftPoints.size());
+							for (const QPoint &pt : magnifierFreehandDraftPoints) {
+								magnifierFreehandNormPoints.emplace_back(
+									double(pt.x() - bbox.left) /
+										double(bbox.width()),
+									double(pt.y() - bbox.top) /
+										double(bbox.height()));
+							}
+							RebuildFreehandMaskTexture();
+							magnifierRegion = QRect(bbox.left, bbox.top, bbox.width(),
+										bbox.height());
+							magnifierCanvasWidth = canvasW;
+							magnifierCanvasHeight = canvasH;
+							hasMagnifierRegion = true;
+							UpdateMagnifierOutput();
+						}
+					}
+				} else {
+					const MagnifierRect rect = BuildMagnifierDragRect(
+						magnifierStart.x(), magnifierStart.y(), sourceX, sourceY, canvasW,
+						canvasH, proportional);
+					if (rect.isValidSelection()) {
+						magnifierRegion =
+							QRect(rect.left, rect.top, rect.width(), rect.height());
+						magnifierCanvasWidth = canvasW;
+						magnifierCanvasHeight = canvasH;
+						hasMagnifierRegion = true;
+						UpdateMagnifierOutput();
+					}
+				}
+			} else if (magnifierDragMode == MAGNIFIER_DRAG_MOVE) {
+				const MagnifierRect init{
+					magnifierDragInitialRect.left(), magnifierDragInitialRect.top(),
+					magnifierDragInitialRect.left() + magnifierDragInitialRect.width(),
+					magnifierDragInitialRect.top() + magnifierDragInitialRect.height()};
+				const MagnifierRect moved = MoveMagnifierRect(
+					init, sourceX - magnifierStart.x(), sourceY - magnifierStart.y(), canvasW,
+					canvasH);
+				magnifierRegion = QRect(moved.left, moved.top, moved.width(), moved.height());
+				magnifierCanvasWidth = canvasW;
+				magnifierCanvasHeight = canvasH;
+				UpdateMagnifierOutput();
+			} else if (magnifierDragMode >= MAGNIFIER_DRAG_RESIZE_TL) {
+				const MagnifierRect init{
+					magnifierDragInitialRect.left(), magnifierDragInitialRect.top(),
+					magnifierDragInitialRect.left() + magnifierDragInitialRect.width(),
+					magnifierDragInitialRect.top() + magnifierDragInitialRect.height()};
+				const MagnifierRect resized = ResizeMagnifierRect(
+					init, static_cast<MagnifierDragMode>(magnifierDragMode), sourceX, sourceY,
+					canvasW, canvasH, proportional);
+				magnifierRegion = QRect(resized.left, resized.top, resized.width(), resized.height());
+				magnifierCanvasWidth = canvasW;
+				magnifierCanvasHeight = canvasH;
+				UpdateMagnifierOutput();
+			}
+		}
+		magnifierDragging = false;
+		magnifierDragMode = MAGNIFIER_DRAG_NONE;
+		magnifierDraftRegion = QRect();
+		magnifierFreehandDraftPoints.clear();
+		int hoverX = 0;
+		int hoverY = 0;
+		const bool hoverIn = GetMagnifierRelativeXY(event->pos().x(), event->pos().y(), hoverX, hoverY, false);
+		UpdateMagnifierHoverCursor(hoverX, hoverY, hoverIn);
+		preview->update();
+		return true;
+	}
 	if (tabletActive) {
 		if (mouseUp) {
 			tabletActive = false;
@@ -1340,6 +2270,90 @@ bool DrawDock::HandleMouseMoveEvent(QMouseEvent *event)
 	if (tabletActive) {
 		return false;
 	}
+	if (magnifierSelecting) {
+		const int shape = magnifierShapeCombo ? ClampMagnifierShape(magnifierShapeCombo->currentData().toInt())
+						      : MAGNIFIER_SHAPE_RECTANGLE;
+		if (magnifierDragging && (event->buttons() & Qt::LeftButton)) {
+			int sourceX = 0;
+			int sourceY = 0;
+			if (GetMagnifierRelativeXY(event->pos().x(), event->pos().y(), sourceX, sourceY, true)) {
+				uint32_t canvasW = 1;
+				uint32_t canvasH = 1;
+				GetCanvasDimensions(canvasW, canvasH);
+				const bool proportional =
+					event->modifiers().testFlag(Qt::ShiftModifier) || ShapeForcesProportional(shape);
+				if (magnifierDragMode == MAGNIFIER_DRAG_CREATE) {
+					if (shape == MAGNIFIER_SHAPE_FREEHAND) {
+						if (magnifierFreehandDraftPoints.empty() ||
+						    (magnifierFreehandDraftPoints.back() - QPoint(sourceX, sourceY))
+								    .manhattanLength() >= 3) {
+							magnifierFreehandDraftPoints.push_back(
+								QPoint(sourceX, sourceY));
+						}
+					} else {
+						const MagnifierRect rect = BuildMagnifierDragRect(
+							magnifierStart.x(), magnifierStart.y(), sourceX, sourceY,
+							canvasW, canvasH, proportional);
+						magnifierDraftRegion =
+							QRect(rect.left, rect.top, rect.width(), rect.height());
+					}
+				} else if (magnifierDragMode == MAGNIFIER_DRAG_MOVE) {
+					const MagnifierRect init{
+						magnifierDragInitialRect.left(), magnifierDragInitialRect.top(),
+						magnifierDragInitialRect.left() + magnifierDragInitialRect.width(),
+						magnifierDragInitialRect.top() + magnifierDragInitialRect.height()};
+					const MagnifierRect moved = MoveMagnifierRect(
+						init, sourceX - magnifierStart.x(), sourceY - magnifierStart.y(),
+						canvasW, canvasH);
+					magnifierRegion = QRect(moved.left, moved.top, moved.width(), moved.height());
+					magnifierCanvasWidth = canvasW;
+					magnifierCanvasHeight = canvasH;
+					UpdateMagnifierOutput();
+				} else if (magnifierDragMode >= MAGNIFIER_DRAG_RESIZE_TL) {
+					const MagnifierRect init{
+						magnifierDragInitialRect.left(), magnifierDragInitialRect.top(),
+						magnifierDragInitialRect.left() + magnifierDragInitialRect.width(),
+						magnifierDragInitialRect.top() + magnifierDragInitialRect.height()};
+					const MagnifierRect resized = ResizeMagnifierRect(
+						init, static_cast<MagnifierDragMode>(magnifierDragMode), sourceX,
+						sourceY, canvasW, canvasH, proportional);
+					magnifierRegion =
+						QRect(resized.left, resized.top, resized.width(), resized.height());
+					magnifierCanvasWidth = canvasW;
+					magnifierCanvasHeight = canvasH;
+					UpdateMagnifierOutput();
+				}
+				preview->update();
+			}
+			return true;
+		}
+		if (event->buttons() == Qt::LeftButton && event->modifiers().testFlag(Qt::ControlModifier)) {
+			QSize size = preview->size() * preview->devicePixelRatioF();
+			if (size.width() > 0 && size.height() > 0) {
+				scrollX = std::clamp(scrollX - float(event->pos().x() - scrollingFromX) / size.width(),
+						     0.0f, 1.0f);
+				scrollY = std::clamp(scrollY - float(event->pos().y() - scrollingFromY) / size.height(),
+						     0.0f, 1.0f);
+			}
+			scrollingFromX = event->pos().x();
+			scrollingFromY = event->pos().y();
+			return true;
+		}
+		if (event->type() == QEvent::Leave) {
+			preview->setCursor(Qt::CrossCursor);
+		} else {
+			int hoverX = 0;
+			int hoverY = 0;
+			const bool hoverIn =
+				GetMagnifierRelativeXY(event->pos().x(), event->pos().y(), hoverX, hoverY, false);
+			UpdateMagnifierHoverCursor(hoverX, hoverY, hoverIn);
+		}
+		if (draw_source) {
+			struct obs_mouse_event leaveEvent = {};
+			obs_source_send_mouse_move(draw_source, &leaveEvent, true);
+		}
+		return true;
+	}
 	if (event->buttons() == Qt::LeftButton && event->modifiers().testFlag(Qt::ControlModifier)) {
 
 		QSize size = preview->size() * preview->devicePixelRatioF();
@@ -1487,6 +2501,10 @@ bool DrawDock::HandleKeyEvent(QKeyEvent *event)
 bool DrawDock::HandleTabletEvent(QTabletEvent *event)
 {
 	if (!event) {
+		return false;
+	}
+	if (magnifierSelecting) {
+		tabletActive = false;
 		return false;
 	}
 
@@ -1642,7 +2660,18 @@ OBSEventFilter *DrawDock::BuildEventFilter()
 void DrawDock::frontend_event(enum obs_frontend_event event, void *data)
 {
 	DrawDock *window = static_cast<DrawDock *>(data);
-	if (event == OBS_FRONTEND_EVENT_FINISHED_LOADING) {
+	if (event == OBS_FRONTEND_EVENT_SCENE_CHANGED || event == OBS_FRONTEND_EVENT_TBAR_VALUE_CHANGED) {
+		window->ResetMagnifierImmediateForTransition();
+	} else if (event == OBS_FRONTEND_EVENT_TRANSITION_STOPPED) {
+		if (window->preview)
+			window->preview->update();
+	} else if (event == OBS_FRONTEND_EVENT_STUDIO_MODE_ENABLED ||
+		   event == OBS_FRONTEND_EVENT_STUDIO_MODE_DISABLED) {
+		if (window->magnifierTransitionAction)
+			window->magnifierTransitionAction->setVisible(obs_frontend_preview_program_mode_active());
+		if (window->preview)
+			window->preview->update();
+	} else if (event == OBS_FRONTEND_EVENT_FINISHED_LOADING) {
 		window->FinishedLoad();
 		window->CreateDrawSource();
 	} else if (event == OBS_FRONTEND_EVENT_SCENE_COLLECTION_CHANGED) {
@@ -1809,6 +2838,37 @@ void DrawDock::DestroyDrawSource()
 	obs_source_release(source);
 }
 
+void DrawDock::UpdateMagnifierOutput()
+{
+	if (!hasMagnifierRegion || !magnifierAction || !magnifierAction->isChecked())
+		return;
+	uint32_t width = 1;
+	uint32_t height = 1;
+	GetCanvasDimensions(width, height);
+	magnifierCanvasWidth = width;
+	magnifierCanvasHeight = height;
+
+	const MagnifierRect rect{magnifierRegion.left(), magnifierRegion.top(),
+				 magnifierRegion.left() + magnifierRegion.width(),
+				 magnifierRegion.top() + magnifierRegion.height()};
+	if (!rect.isValidSelection())
+		return;
+
+	const MagnifierNormalizedRegion norm = ComputeMagnifierNormalizedRegion(rect, width, height);
+	const int shape = magnifierShapeCombo ? ClampMagnifierShape(magnifierShapeCombo->currentData().toInt())
+					      : MAGNIFIER_SHAPE_RECTANGLE;
+
+	magnifierMinX.store(norm.minX);
+	magnifierMinY.store(norm.minY);
+	magnifierMaxX.store(norm.maxX);
+	magnifierMaxY.store(norm.maxY);
+	magnifierCenterX.store(norm.centerX);
+	magnifierCenterY.store(norm.centerY);
+	magnifierShapeType.store(shape);
+	magnifierTargetZoom.store((float)magnificationSpin->value());
+	magnifierZoomSpeed.store((float)zoomSpeedSpin->value());
+}
+
 void DrawDock::SaveConfig()
 {
 	char *path = obs_module_config_path("config.json");
@@ -1835,6 +2895,19 @@ void DrawDock::SaveConfig()
 		obs_data_array_release(hideHotkeyData);
 	}
 
+	if (magnifierToggleHotkey != OBS_INVALID_HOTKEY_ID) {
+		if (obs_data_array_t *magToggleData = obs_hotkey_save(magnifierToggleHotkey)) {
+			obs_data_set_array(config, "magnifier_toggle_hotkey", magToggleData);
+			obs_data_array_release(magToggleData);
+		}
+	}
+	if (magnifierShapeHotkey != OBS_INVALID_HOTKEY_ID) {
+		if (obs_data_array_t *magShapeData = obs_hotkey_save(magnifierShapeHotkey)) {
+			obs_data_set_array(config, "magnifier_shape_hotkey", magShapeData);
+			obs_data_array_release(magShapeData);
+		}
+	}
+
 	obs_data_array_t *tools = obs_data_get_array(config, "tools");
 	size_t count = obs_data_array_count(tools);
 	for (size_t i = 0; i < count; i++) {
@@ -1853,6 +2926,14 @@ void DrawDock::SaveConfig()
 		obs_data_release(ts);
 	}
 	obs_data_array_release(tools);
+
+	if (magnifierShapeCombo)
+		obs_data_set_int(config, "magnifier_shape",
+				 ClampMagnifierShape(magnifierShapeCombo->currentData().toInt()));
+	if (magnificationSpin)
+		obs_data_set_double(config, "magnifier_factor", magnificationSpin->value());
+	if (zoomSpeedSpin)
+		obs_data_set_double(config, "magnifier_zoom_speed", zoomSpeedSpin->value());
 
 	if (obs_data_get_bool(config, "windowed")) {
 		auto dock = (QDockWidget *)parent();
@@ -1912,15 +2993,80 @@ void DrawDock::source_create(void *data, calldata_t *cd)
 	window->CreateDrawSource(source);
 }
 
+void DrawDock::source_transition_start(void *data, calldata_t *cd)
+{
+	DrawDock *window = static_cast<DrawDock *>(data);
+	if (!window)
+		return;
+	obs_source_t *source = (obs_source_t *)calldata_ptr(cd, "source");
+	if (!source)
+		return;
+	obs_source_t *mainTransition = obs_get_output_source(0);
+	const bool isMainTransition = (mainTransition && source == mainTransition);
+	if (mainTransition)
+		obs_source_release(mainTransition);
+	if (!isMainTransition)
+		return;
+
+	window->magnifierZoom.store(1.0f);
+	window->magnifierTargetZoom.store(1.0f);
+	QMetaObject::invokeMethod(
+		window, [window]() { window->ResetMagnifierImmediateForTransition(); }, Qt::AutoConnection);
+}
+
+void DrawDock::magnifier_toggle_hotkey(void *data, obs_hotkey_id id, obs_hotkey_t *hotkey, bool pressed)
+{
+	UNUSED_PARAMETER(id);
+	UNUSED_PARAMETER(hotkey);
+	if (!pressed)
+		return;
+	DrawDock *window = static_cast<DrawDock *>(data);
+	if (!window)
+		return;
+	QMetaObject::invokeMethod(
+		window,
+		[window]() {
+			if (window->magnifierAction)
+				window->magnifierAction->trigger();
+		},
+		Qt::AutoConnection);
+}
+
+void DrawDock::magnifier_shape_hotkey(void *data, obs_hotkey_id id, obs_hotkey_t *hotkey, bool pressed)
+{
+	UNUSED_PARAMETER(id);
+	UNUSED_PARAMETER(hotkey);
+	if (!pressed)
+		return;
+	DrawDock *window = static_cast<DrawDock *>(data);
+	if (!window)
+		return;
+	QMetaObject::invokeMethod(
+		window,
+		[window]() {
+			if (window->magnifierShapeCombo && window->magnifierShapeCombo->count() > 0) {
+				const int next =
+					(window->magnifierShapeCombo->currentIndex() + 1) % window->magnifierShapeCombo->count();
+				window->magnifierShapeCombo->setCurrentIndex(next);
+			}
+		},
+		Qt::AutoConnection);
+}
+
 void DrawDock::video_reset(void *data, calldata_t *cd)
 {
 	UNUSED_PARAMETER(cd);
 	DrawDock *window = static_cast<DrawDock *>(data);
-	if (!window || !window->draw_source)
+	if (!window)
 		return;
 
 	struct obs_video_info ovi = {};
 	if (!obs_get_video_info(&ovi) || ovi.base_width == 0 || ovi.base_height == 0)
+		return;
+
+	window->SyncMagnifierCanvasSize(ovi.base_width, ovi.base_height);
+
+	if (!window->draw_source)
 		return;
 
 	if (obs_source_get_width(window->draw_source) == ovi.base_width &&
@@ -2253,6 +3399,8 @@ void DrawDock::PostLoad()
 
 void DrawDock::FinishedLoad()
 {
+	if (magnifierTransitionAction)
+		magnifierTransitionAction->setVisible(obs_frontend_preview_program_mode_active());
 	auto imageIcon = static_cast<QMainWindow *>(obs_frontend_get_main_window())->property("imageIcon").value<QIcon>();
 	imageAction->setIcon(imageIcon);
 	toolCombo->setItemIcon(TOOL_STAMP, imageIcon);

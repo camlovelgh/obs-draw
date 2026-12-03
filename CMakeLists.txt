@@ -57,6 +57,7 @@ endif()
 target_sources(${PROJECT_NAME} PRIVATE
 	draw-dock.cpp
 	draw-dock.hpp
+	magnifier-utils.hpp
     draw-source.c
     draw-source.h
     qt-display.cpp

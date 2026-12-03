@@ -1,0 +1,111 @@
+uniform float4x4 ViewProj;
+uniform texture2d image;
+uniform texture2d mask_image;
+uniform float2 center;
+uniform float2 region_min;
+uniform float2 region_max;
+uniform float2 canvas_size;
+uniform float magnification;
+uniform int shape_type;
+
+sampler_state textureSampler {
+	Filter   = Linear;
+	AddressU = Clamp;
+	AddressV = Clamp;
+};
+
+struct VertData {
+	float4 pos : POSITION;
+	float2 uv  : TEXCOORD0;
+};
+
+VertData VSMagnifier(VertData v_in)
+{
+	VertData vert_out;
+	vert_out.pos = mul(float4(v_in.pos.xyz, 1.0), ViewProj);
+	vert_out.uv  = v_in.uv;
+	return vert_out;
+}
+
+float ComputeShapeMask(float2 uv)
+{
+	float2 safe_canvas = max(canvas_size, float2(1.0, 1.0));
+	float2 px = uv * safe_canvas;
+	float2 min_px = region_min * safe_canvas;
+	float2 max_px = region_max * safe_canvas;
+	float2 c_px = (min_px + max_px) * 0.5;
+	float2 hs_px = max((max_px - min_px) * 0.5, float2(1.0, 1.0));
+	float2 rel = px - c_px;
+	float2 d = abs(rel);
+
+	float2 span = max(region_max - region_min, float2(0.0001, 0.0001));
+	float2 mask_uv = clamp((uv - region_min) / span, float2(0.0, 0.0), float2(1.0, 1.0));
+	float freehand_alpha = mask_image.Sample(textureSampler, mask_uv).a;
+
+	float result = 0.0;
+	if (shape_type == 7) {
+		if (uv.x >= region_min.x && uv.x <= region_max.x &&
+		    uv.y >= region_min.y && uv.y <= region_max.y) {
+			result = freehand_alpha;
+		}
+	} else {
+		float sdf = 1.0;
+		if (shape_type == 0) {
+			float2 q = d - hs_px;
+			sdf = max(q.x, q.y);
+		} else if (shape_type == 1) {
+			float r = min(hs_px.x, hs_px.y) * 0.28;
+			float2 q = d - (hs_px - float2(r, r));
+			sdf = length(max(q, float2(0.0, 0.0))) + min(max(q.x, q.y), 0.0) - r;
+		} else if (shape_type == 2) {
+			float r = min(hs_px.x, hs_px.y);
+			sdf = length(rel) - r;
+		} else if (shape_type == 3) {
+			float2 norm_d = rel / hs_px;
+			float len_n = length(norm_d);
+			float2 grad = (norm_d / max(len_n, 0.0001)) / hs_px;
+			sdf = (len_n - 1.0) / max(length(grad), 0.0001);
+		} else if (shape_type == 4) {
+			if (hs_px.x >= hs_px.y) {
+				float r = hs_px.y;
+				float2 q = float2(max(d.x - (hs_px.x - r), 0.0), d.y);
+				sdf = length(q) - r;
+			} else {
+				float r = hs_px.x;
+				float2 q = float2(d.x, max(d.y - (hs_px.y - r), 0.0));
+				sdf = length(q) - r;
+			}
+		} else if (shape_type == 5) {
+			float denom = max(length(hs_px), 1.0);
+			sdf = (d.x * hs_px.y + d.y * hs_px.x - hs_px.x * hs_px.y) / denom;
+		} else if (shape_type == 6) {
+			float denom = max(length(float2(hs_px.y, hs_px.x * 0.5)), 1.0);
+			float sdf_slant = (d.x * hs_px.y + d.y * (hs_px.x * 0.5) - hs_px.x * hs_px.y) / denom;
+			sdf = max(d.y - hs_px.y, sdf_slant);
+		}
+		result = 1.0 - smoothstep(-0.75, 0.75, sdf);
+	}
+
+	return result;
+}
+
+float4 PSMagnifier(VertData v_in) : TARGET
+{
+	float4 base_color = image.Sample(textureSampler, v_in.uv);
+	float2 zoomed_uv = clamp((v_in.uv - center) / max(magnification, 1.0) + center, float2(0.0, 0.0), float2(1.0, 1.0));
+	float4 zoomed_color = image.Sample(textureSampler, zoomed_uv);
+
+	float2 span = region_max - region_min;
+	float active = (magnification > 1.0005 && span.x > 0.0 && span.y > 0.0) ? 1.0 : 0.0;
+	float mask = ComputeShapeMask(v_in.uv) * active;
+	return lerp(base_color, zoomed_color, mask);
+}
+
+technique Draw
+{
+	pass
+	{
+		vertex_shader = VSMagnifier(v_in);
+		pixel_shader  = PSMagnifier(v_in);
+	}
+}
