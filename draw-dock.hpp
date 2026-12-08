@@ -6,12 +6,14 @@
 #include <QDockWidget>
 #include <QDoubleSpinBox>
 #include <QFrame>
+#include <QHBoxLayout>
 #include <QMouseEvent>
 #include <QPoint>
 #include <QPointF>
 #include <QRect>
 #include <QString>
 #include <QToolBar>
+#include <QToolButton>
 #include <atomic>
 #include <vector>
 
@@ -40,13 +42,18 @@ private:
 	obs_source_t *mouse_down_target = nullptr;
 
 	QToolBar *toolbar;
+	QWidget *magnifierToolbar = nullptr;
+	QToolButton *magnifierButton = nullptr;
+	QToolButton *magnifierExecuteButton = nullptr;
+	QToolButton *magnifierSpotlightButton = nullptr;
 	QComboBox *drawCombo;
 	QComboBox *toolCombo;
 	QAction *colorAction;
 	QAction *imageAction;
 	QAction *clearAction;
 	QAction *magnifierAction;
-	QAction *magnifierTransitionAction = nullptr;
+	QAction *magnifierExecuteAction = nullptr;
+	QAction *magnifierSpotlightAction = nullptr;
 	QComboBox *magnifierShapeCombo;
 	QDoubleSpinBox *magnificationSpin;
 	QDoubleSpinBox *zoomSpeedSpin;
@@ -60,6 +67,7 @@ private:
 	obs_hotkey_pair_id showHideHotkey = OBS_INVALID_HOTKEY_PAIR_ID;
 	obs_hotkey_id magnifierToggleHotkey = OBS_INVALID_HOTKEY_ID;
 	obs_hotkey_id magnifierShapeHotkey = OBS_INVALID_HOTKEY_ID;
+	obs_hotkey_id magnifierExecuteHotkey = OBS_INVALID_HOTKEY_ID;
 
 	float zoom = 1.0f;
 	float scrollX = 0.5f;
@@ -78,6 +86,7 @@ private:
 	bool magnifierSelecting = false;
 	bool magnifierDragging = false;
 	bool hasMagnifierRegion = false;
+	bool magnifierExecuting = false;
 	std::atomic<float> magnifierCenterX{0.5f};
 	std::atomic<float> magnifierCenterY{0.5f};
 	std::atomic<float> magnifierMinX{0.5f};
@@ -85,6 +94,7 @@ private:
 	std::atomic<float> magnifierMaxX{0.5f};
 	std::atomic<float> magnifierMaxY{0.5f};
 	std::atomic<int> magnifierShapeType{0};
+	std::atomic<bool> magnifierSpotlight{false};
 	std::atomic<float> magnifierZoom{1.0f};
 	std::atomic<float> magnifierTargetZoom{1.0f};
 	std::atomic<float> magnifierZoomSpeed{2.0f};
@@ -97,6 +107,7 @@ private:
 	gs_eparam_t *magnifierCanvasSizeParam = nullptr;
 	gs_eparam_t *magnifierFactorParam = nullptr;
 	gs_eparam_t *magnifierShapeParam = nullptr;
+	gs_eparam_t *magnifierSpotlightParam = nullptr;
 	gs_texture_t *magnifierSourceTexture = nullptr;
 	gs_texture_t *magnifierMaskTexture = nullptr;
 	gs_texture_t *magnifierBadgeTexture = nullptr;
@@ -119,6 +130,11 @@ private:
 	void RebuildFreehandMaskTexture();
 	void UpdateMagnifierBadgeTexture();
 	void ResetMagnifierImmediateForTransition();
+	void UpdateMagnifierToolbarVisibility();
+	QIcon CreateMagnifierIcon(bool active = false) const;
+	QIcon CreateMagnifierExecuteIcon(bool executing = false) const;
+	QIcon CreateMagnifierSpotlightIcon(bool active = false) const;
+	QIcon CreateMagnifierShapeIcon(int shape) const;
 	void SyncMagnifierCanvasSize(uint32_t width, uint32_t height);
 	bool GetSourceRelativeXY(int mouseX, int mouseY, int &x, int &y);
 
@@ -160,6 +176,7 @@ private:
 	static bool hide_hotkey(void *data, obs_hotkey_pair_id id, obs_hotkey_t *hotkey, bool pressed);
 	static void magnifier_toggle_hotkey(void *data, obs_hotkey_id id, obs_hotkey_t *hotkey, bool pressed);
 	static void magnifier_shape_hotkey(void *data, obs_hotkey_id id, obs_hotkey_t *hotkey, bool pressed);
+	static void magnifier_execute_hotkey(void *data, obs_hotkey_id id, obs_hotkey_t *hotkey, bool pressed);
 	static void favorite_tool_hotkey(void *data, obs_hotkey_id id, obs_hotkey_t *hotkey, bool pressed);
 	static void vendor_request_version(obs_data_t *request_data, obs_data_t *response_data, void *);
 	static void vendor_request_clear(obs_data_t *request_data, obs_data_t *response_data, void *);

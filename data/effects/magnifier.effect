@@ -7,6 +7,7 @@ uniform float2 region_max;
 uniform float2 canvas_size;
 uniform float magnification;
 uniform int shape_type;
+uniform bool spotlight_enabled;
 
 sampler_state textureSampler {
 	Filter   = Linear;
@@ -27,7 +28,7 @@ VertData VSMagnifier(VertData v_in)
 	return vert_out;
 }
 
-float ComputeShapeMask(float2 uv)
+float ComputeShapeSdf(float2 uv)
 {
 	float2 safe_canvas = max(canvas_size, float2(1.0, 1.0));
 	float2 px = uv * safe_canvas;
@@ -38,55 +39,41 @@ float ComputeShapeMask(float2 uv)
 	float2 rel = px - c_px;
 	float2 d = abs(rel);
 
-	float2 span = max(region_max - region_min, float2(0.0001, 0.0001));
-	float2 mask_uv = clamp((uv - region_min) / span, float2(0.0, 0.0), float2(1.0, 1.0));
-	float freehand_alpha = mask_image.Sample(textureSampler, mask_uv).a;
-
-	float result = 0.0;
-	if (shape_type == 7) {
-		if (uv.x >= region_min.x && uv.x <= region_max.x &&
-		    uv.y >= region_min.y && uv.y <= region_max.y) {
-			result = freehand_alpha;
+	float sdf = 100.0;
+	if (shape_type == 0) {
+		float2 q = d - hs_px;
+		sdf = max(q.x, q.y);
+	} else if (shape_type == 1) {
+		float r = min(hs_px.x, hs_px.y) * 0.28;
+		float2 q = d - (hs_px - float2(r, r));
+		sdf = length(max(q, float2(0.0, 0.0))) + min(max(q.x, q.y), 0.0) - r;
+	} else if (shape_type == 2) {
+		float r = min(hs_px.x, hs_px.y);
+		sdf = length(rel) - r;
+	} else if (shape_type == 3) {
+		float2 norm_d = rel / hs_px;
+		float len_n = length(norm_d);
+		float2 grad = (norm_d / max(len_n, 0.0001)) / hs_px;
+		sdf = (len_n - 1.0) / max(length(grad), 0.0001);
+	} else if (shape_type == 4) {
+		if (hs_px.x >= hs_px.y) {
+			float r = hs_px.y;
+			float2 q = float2(max(d.x - (hs_px.x - r), 0.0), d.y);
+			sdf = length(q) - r;
+		} else {
+			float r = hs_px.x;
+			float2 q = float2(d.x, max(d.y - (hs_px.y - r), 0.0));
+			sdf = length(q) - r;
 		}
-	} else {
-		float sdf = 1.0;
-		if (shape_type == 0) {
-			float2 q = d - hs_px;
-			sdf = max(q.x, q.y);
-		} else if (shape_type == 1) {
-			float r = min(hs_px.x, hs_px.y) * 0.28;
-			float2 q = d - (hs_px - float2(r, r));
-			sdf = length(max(q, float2(0.0, 0.0))) + min(max(q.x, q.y), 0.0) - r;
-		} else if (shape_type == 2) {
-			float r = min(hs_px.x, hs_px.y);
-			sdf = length(rel) - r;
-		} else if (shape_type == 3) {
-			float2 norm_d = rel / hs_px;
-			float len_n = length(norm_d);
-			float2 grad = (norm_d / max(len_n, 0.0001)) / hs_px;
-			sdf = (len_n - 1.0) / max(length(grad), 0.0001);
-		} else if (shape_type == 4) {
-			if (hs_px.x >= hs_px.y) {
-				float r = hs_px.y;
-				float2 q = float2(max(d.x - (hs_px.x - r), 0.0), d.y);
-				sdf = length(q) - r;
-			} else {
-				float r = hs_px.x;
-				float2 q = float2(d.x, max(d.y - (hs_px.y - r), 0.0));
-				sdf = length(q) - r;
-			}
-		} else if (shape_type == 5) {
-			float denom = max(length(hs_px), 1.0);
-			sdf = (d.x * hs_px.y + d.y * hs_px.x - hs_px.x * hs_px.y) / denom;
-		} else if (shape_type == 6) {
-			float denom = max(length(float2(hs_px.y, hs_px.x * 0.5)), 1.0);
-			float sdf_slant = (d.x * hs_px.y + d.y * (hs_px.x * 0.5) - hs_px.x * hs_px.y) / denom;
-			sdf = max(d.y - hs_px.y, sdf_slant);
-		}
-		result = 1.0 - smoothstep(-0.75, 0.75, sdf);
+	} else if (shape_type == 5) {
+		float denom = max(length(hs_px), 1.0);
+		sdf = (d.x * hs_px.y + d.y * hs_px.x - hs_px.x * hs_px.y) / denom;
+	} else if (shape_type == 6) {
+		float denom = max(length(float2(hs_px.y, hs_px.x * 0.5)), 1.0);
+		float sdf_slant = (d.x * hs_px.y + d.y * (hs_px.x * 0.5) - hs_px.x * hs_px.y) / denom;
+		sdf = max(d.y - hs_px.y, sdf_slant);
 	}
-
-	return result;
+	return sdf;
 }
 
 float4 PSMagnifier(VertData v_in) : TARGET
@@ -97,8 +84,38 @@ float4 PSMagnifier(VertData v_in) : TARGET
 
 	float2 span = region_max - region_min;
 	float active = (magnification > 1.0005 && span.x > 0.0 && span.y > 0.0) ? 1.0 : 0.0;
-	float mask = ComputeShapeMask(v_in.uv) * active;
-	return lerp(base_color, zoomed_color, mask);
+
+	float2 safe_span = max(span, float2(0.0001, 0.0001));
+	float2 mask_uv = clamp((v_in.uv - region_min) / safe_span, float2(0.0, 0.0), float2(1.0, 1.0));
+	float freehand_alpha = mask_image.Sample(textureSampler, mask_uv).a;
+
+	float2 texel_step = float2(2.0, 2.0) / max(canvas_size, float2(1.0, 1.0));
+	float fh_l = mask_image.Sample(textureSampler, clamp((v_in.uv - float2(texel_step.x, 0.0) - region_min) / safe_span, float2(0.0, 0.0), float2(1.0, 1.0))).a;
+	float fh_r = mask_image.Sample(textureSampler, clamp((v_in.uv + float2(texel_step.x, 0.0) - region_min) / safe_span, float2(0.0, 0.0), float2(1.0, 1.0))).a;
+	float fh_u = mask_image.Sample(textureSampler, clamp((v_in.uv - float2(0.0, texel_step.y) - region_min) / safe_span, float2(0.0, 0.0), float2(1.0, 1.0))).a;
+	float fh_d = mask_image.Sample(textureSampler, clamp((v_in.uv + float2(0.0, texel_step.y) - region_min) / safe_span, float2(0.0, 0.0), float2(1.0, 1.0))).a;
+
+	float in_box = (v_in.uv.x >= region_min.x && v_in.uv.x <= region_max.x &&
+			v_in.uv.y >= region_min.y && v_in.uv.y <= region_max.y) ? 1.0 : 0.0;
+
+	float sdf = ComputeShapeSdf(v_in.uv);
+	float sdf_mask = 1.0 - smoothstep(-0.75, 0.75, sdf);
+	float sdf_border = (1.0 - smoothstep(0.0, 1.25, abs(sdf + 1.25))) * (1.0 - smoothstep(-3.5, -2.25, -sdf));
+
+	float fh_mask = freehand_alpha * in_box;
+	float fh_edge = saturate((1.0 - min(min(fh_l, fh_r), min(fh_u, fh_d))) * fh_mask * 2.0);
+
+	float mask = (shape_type == 7 ? fh_mask : sdf_mask) * active;
+	float border = (shape_type == 7 ? fh_edge : sdf_border) * active;
+
+	float spot_factor = spotlight_enabled ? 1.0 : 0.0;
+	float zoom_t = saturate((magnification - 1.0) * 2.0);
+	float4 dimmed_base = float4(base_color.rgb * lerp(1.0, 0.52, spot_factor * zoom_t * active), base_color.a);
+
+	float4 composited = lerp(dimmed_base, zoomed_color, mask);
+	float3 border_rgb = float3(1.0, 0.42, 0.12);
+	composited.rgb = lerp(composited.rgb, border_rgb, border * spot_factor * zoom_t * 0.92);
+	return composited;
 }
 
 technique Draw

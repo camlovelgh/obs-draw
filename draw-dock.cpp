@@ -204,6 +204,7 @@ DrawDock::DrawDock(QWidget *_parent) : QFrame(_parent), eventFilter(BuildEventFi
 {
 	auto ml = new QVBoxLayout(this);
 	ml->setContentsMargins(0, 0, 0, 0);
+	ml->setSpacing(2);
 	setLayout(ml);
 
 	obs_enter_graphics();
@@ -226,6 +227,7 @@ DrawDock::DrawDock(QWidget *_parent) : QFrame(_parent), eventFilter(BuildEventFi
 		magnifierCanvasSizeParam = gs_effect_get_param_by_name(magnifierEffect, "canvas_size");
 		magnifierFactorParam = gs_effect_get_param_by_name(magnifierEffect, "magnification");
 		magnifierShapeParam = gs_effect_get_param_by_name(magnifierEffect, "shape_type");
+		magnifierSpotlightParam = gs_effect_get_param_by_name(magnifierEffect, "spotlight_enabled");
 	}
 
 	obs_leave_graphics();
@@ -245,6 +247,8 @@ DrawDock::DrawDock(QWidget *_parent) : QFrame(_parent), eventFilter(BuildEventFi
 	signal_handler_connect(sh, "video_reset", video_reset, this);
 
 	toolbar = new QToolBar();
+	toolbar->setIconSize(QSize(18, 18));
+	toolbar->setStyleSheet(QStringLiteral("QToolBar { spacing: 4px; padding: 2px 4px; }"));
 	ml->addWidget(toolbar);
 
 	auto a = toolbar->addAction(QString::fromUtf8(obs_module_text("Config")), [this] {
@@ -686,6 +690,12 @@ DrawDock::DrawDock(QWidget *_parent) : QFrame(_parent), eventFilter(BuildEventFi
 		obs_hotkey_load(magnifierShapeHotkey, magShapeHotkeys);
 		obs_data_array_release(magShapeHotkeys);
 	}
+	magnifierExecuteHotkey = obs_hotkey_register_frontend(
+		"draw_magnifier_execute", obs_module_text("DrawMagnifierExecute"), magnifier_execute_hotkey, this);
+	if (obs_data_array_t *magExecHotkeys = obs_data_get_array(config, "magnifier_execute_hotkey")) {
+		obs_hotkey_load(magnifierExecuteHotkey, magExecHotkeys);
+		obs_data_array_release(magExecHotkeys);
+	}
 
 	obs_data_array_t *tools = obs_data_get_array(config, "tools");
 	auto count = obs_data_array_count(tools);
@@ -700,7 +710,8 @@ DrawDock::DrawDock(QWidget *_parent) : QFrame(_parent), eventFilter(BuildEventFi
 	obs_data_array_release(tools);
 
 	toolCombo = new QComboBox;
-	toolCombo->setMinimumWidth(60);
+	toolCombo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+	toolCombo->setMinimumContentsLength(6);
 	auto demoColor = palette().buttonText().color();
 	toolCombo->addItem(CreateToolIcon(demoColor, TOOL_NONE), obs_module_text("None"), QVariant(TOOL_NONE));
 	toolCombo->addItem(CreateToolIcon(demoColor, TOOL_PENCIL), obs_module_text("Pencil"), QVariant(TOOL_PENCIL));
@@ -721,7 +732,18 @@ DrawDock::DrawDock(QWidget *_parent) : QFrame(_parent), eventFilter(BuildEventFi
 	toolCombo->addItem(CreateToolIcon(demoColor, TOOL_STAMP), obs_module_text("Stamp"), QVariant(TOOL_STAMP));
 	toolCombo->addItem(CreateToolIcon(demoColor, TOOL_IMAGE), obs_module_text("Image"), QVariant(TOOL_IMAGE));
 
-	magnifierAction = toolbar->addAction(QString::fromUtf8(obs_module_text("Magnifier")));
+	magnifierToolbar = new QWidget(this);
+	magnifierToolbar->setObjectName(QStringLiteral("magnifierToolbar"));
+	magnifierToolbar->setStyleSheet(QStringLiteral(
+		"#magnifierToolbar { border-top: 1px solid palette(mid); }"
+		"#magnifierToolbar QToolButton { padding: 3px 8px; border-radius: 4px; border: 1px solid palette(mid); }"
+		"#magnifierToolbar QToolButton:checked { background-color: palette(highlight); color: palette(highlighted-text); border-color: palette(highlight); }"
+		"#magnifierToolbar QToolButton:disabled { opacity: 0.45; }"));
+	auto *magLayout = new QHBoxLayout(magnifierToolbar);
+	magLayout->setContentsMargins(4, 3, 4, 3);
+	magLayout->setSpacing(6);
+
+	magnifierAction = new QAction(CreateMagnifierIcon(false), QString::fromUtf8(obs_module_text("Magnifier")), this);
 	magnifierAction->setCheckable(true);
 	magnifierAction->setToolTip(QString::fromUtf8(obs_module_text("MagnifierTooltip")));
 	connect(magnifierAction, &QAction::toggled, [this](bool enabled) {
@@ -731,8 +753,18 @@ DrawDock::DrawDock(QWidget *_parent) : QFrame(_parent), eventFilter(BuildEventFi
 		magnifierDraftRegion = QRect();
 		magnifierFreehandDraftPoints.clear();
 		hasMagnifierRegion = false;
+		magnifierExecuting = false;
 		magnifierRegion = QRect();
 		magnifierFreehandNormPoints.clear();
+		magnifierAction->setIcon(CreateMagnifierIcon(enabled));
+		if (magnifierExecuteAction) {
+			magnifierExecuteAction->blockSignals(true);
+			magnifierExecuteAction->setChecked(false);
+			magnifierExecuteAction->setEnabled(false);
+			magnifierExecuteAction->setText(QString::fromUtf8(obs_module_text("MagnifierExecute")));
+			magnifierExecuteAction->setIcon(CreateMagnifierExecuteIcon(false));
+			magnifierExecuteAction->blockSignals(false);
+		}
 		if (enabled) {
 			magnifierZoom.store(1.0f);
 			magnifierTargetZoom.store(1.0f);
@@ -747,24 +779,46 @@ DrawDock::DrawDock(QWidget *_parent) : QFrame(_parent), eventFilter(BuildEventFi
 			magnifierZoomSpeed.store((float)zoomSpeedSpin->value());
 			magnifierTargetZoom.store(1.0f);
 		}
+		UpdateMagnifierToolbarVisibility();
 		preview->update();
 	});
-	magnifierShapeCombo = new QComboBox;
-	magnifierShapeCombo->addItem(QString::fromUtf8(obs_module_text("MagnifierRectangle")),
+	magnifierButton = new QToolButton(magnifierToolbar);
+	magnifierButton->setDefaultAction(magnifierAction);
+	magnifierButton->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+	magnifierButton->setIconSize(QSize(16, 16));
+	magLayout->addWidget(magnifierButton);
+
+	auto *sep1 = new QFrame(magnifierToolbar);
+	sep1->setFrameShape(QFrame::VLine);
+	sep1->setFrameShadow(QFrame::Sunken);
+	magLayout->addWidget(sep1);
+
+	magnifierShapeCombo = new QComboBox(magnifierToolbar);
+	magnifierShapeCombo->setSizeAdjustPolicy(QComboBox::AdjustToContents);
+	magnifierShapeCombo->setIconSize(QSize(16, 16));
+	magnifierShapeCombo->addItem(CreateMagnifierShapeIcon(MAGNIFIER_SHAPE_RECTANGLE),
+				     QString::fromUtf8(obs_module_text("MagnifierRectangle")),
 				     int(MAGNIFIER_SHAPE_RECTANGLE));
-	magnifierShapeCombo->addItem(QString::fromUtf8(obs_module_text("MagnifierRoundedRect")),
+	magnifierShapeCombo->addItem(CreateMagnifierShapeIcon(MAGNIFIER_SHAPE_ROUNDED_RECT),
+				     QString::fromUtf8(obs_module_text("MagnifierRoundedRect")),
 				     int(MAGNIFIER_SHAPE_ROUNDED_RECT));
-	magnifierShapeCombo->addItem(QString::fromUtf8(obs_module_text("MagnifierCircle")),
+	magnifierShapeCombo->addItem(CreateMagnifierShapeIcon(MAGNIFIER_SHAPE_CIRCLE),
+				     QString::fromUtf8(obs_module_text("MagnifierCircle")),
 				     int(MAGNIFIER_SHAPE_CIRCLE));
-	magnifierShapeCombo->addItem(QString::fromUtf8(obs_module_text("MagnifierEllipse")),
+	magnifierShapeCombo->addItem(CreateMagnifierShapeIcon(MAGNIFIER_SHAPE_ELLIPSE),
+				     QString::fromUtf8(obs_module_text("MagnifierEllipse")),
 				     int(MAGNIFIER_SHAPE_ELLIPSE));
-	magnifierShapeCombo->addItem(QString::fromUtf8(obs_module_text("MagnifierCapsule")),
+	magnifierShapeCombo->addItem(CreateMagnifierShapeIcon(MAGNIFIER_SHAPE_CAPSULE),
+				     QString::fromUtf8(obs_module_text("MagnifierCapsule")),
 				     int(MAGNIFIER_SHAPE_CAPSULE));
-	magnifierShapeCombo->addItem(QString::fromUtf8(obs_module_text("MagnifierDiamond")),
+	magnifierShapeCombo->addItem(CreateMagnifierShapeIcon(MAGNIFIER_SHAPE_DIAMOND),
+				     QString::fromUtf8(obs_module_text("MagnifierDiamond")),
 				     int(MAGNIFIER_SHAPE_DIAMOND));
-	magnifierShapeCombo->addItem(QString::fromUtf8(obs_module_text("MagnifierHexagon")),
+	magnifierShapeCombo->addItem(CreateMagnifierShapeIcon(MAGNIFIER_SHAPE_HEXAGON),
+				     QString::fromUtf8(obs_module_text("MagnifierHexagon")),
 				     int(MAGNIFIER_SHAPE_HEXAGON));
-	magnifierShapeCombo->addItem(QString::fromUtf8(obs_module_text("MagnifierFreehand")),
+	magnifierShapeCombo->addItem(CreateMagnifierShapeIcon(MAGNIFIER_SHAPE_FREEHAND),
+				     QString::fromUtf8(obs_module_text("MagnifierFreehand")),
 				     int(MAGNIFIER_SHAPE_FREEHAND));
 	magnifierShapeCombo->setToolTip(QString::fromUtf8(obs_module_text("MagnifierShapeTooltip")));
 	int initialShape = MAGNIFIER_SHAPE_RECTANGLE;
@@ -776,7 +830,7 @@ DrawDock::DrawDock(QWidget *_parent) : QFrame(_parent), eventFilter(BuildEventFi
 	}
 	magnifierShapeCombo->setCurrentIndex(initialShape);
 	magnifierShapeType.store(initialShape);
-	toolbar->addWidget(magnifierShapeCombo);
+	magLayout->addWidget(magnifierShapeCombo);
 	connect(magnifierShapeCombo, &QComboBox::currentIndexChanged, [this](int) {
 		const int shape = ClampMagnifierShape(magnifierShapeCombo->currentData().toInt());
 		magnifierShapeType.store(shape);
@@ -791,7 +845,7 @@ DrawDock::DrawDock(QWidget *_parent) : QFrame(_parent), eventFilter(BuildEventFi
 		UpdateMagnifierOutput();
 		preview->update();
 	});
-	magnificationSpin = new QDoubleSpinBox;
+	magnificationSpin = new QDoubleSpinBox(magnifierToolbar);
 	magnificationSpin->setRange(1.0, 8.0);
 	magnificationSpin->setSingleStep(0.25);
 	const double initialMagnification =
@@ -801,7 +855,7 @@ DrawDock::DrawDock(QWidget *_parent) : QFrame(_parent), eventFilter(BuildEventFi
 	magnificationSpin->setValue(initialMagnification);
 	magnificationSpin->setSuffix(QString::fromUtf8(obs_module_text("MagnificationSuffix")));
 	magnificationSpin->setToolTip(QString::fromUtf8(obs_module_text("MagnificationTooltip")));
-	toolbar->addWidget(magnificationSpin);
+	magLayout->addWidget(magnificationSpin);
 	connect(magnificationSpin, &QDoubleSpinBox::valueChanged, [this](double value) {
 		if (config)
 			obs_data_set_double(config, "magnifier_factor", value);
@@ -809,7 +863,7 @@ DrawDock::DrawDock(QWidget *_parent) : QFrame(_parent), eventFilter(BuildEventFi
 		UpdateMagnifierOutput();
 		preview->update();
 	});
-	zoomSpeedSpin = new QDoubleSpinBox;
+	zoomSpeedSpin = new QDoubleSpinBox(magnifierToolbar);
 	zoomSpeedSpin->setRange(0.25, 12.0);
 	zoomSpeedSpin->setSingleStep(0.25);
 	const double initialZoomSpeed =
@@ -820,20 +874,72 @@ DrawDock::DrawDock(QWidget *_parent) : QFrame(_parent), eventFilter(BuildEventFi
 	magnifierZoomSpeed.store((float)initialZoomSpeed);
 	zoomSpeedSpin->setSuffix(QString::fromUtf8(obs_module_text("ZoomSpeedSuffix")));
 	zoomSpeedSpin->setToolTip(QString::fromUtf8(obs_module_text("ZoomSpeedTooltip")));
-	toolbar->addWidget(zoomSpeedSpin);
+	magLayout->addWidget(zoomSpeedSpin);
 	connect(zoomSpeedSpin, &QDoubleSpinBox::valueChanged, [this](double value) {
 		magnifierZoomSpeed.store((float)value);
 		if (config)
 			obs_data_set_double(config, "magnifier_zoom_speed", value);
 	});
-	magnifierTransitionAction =
-		toolbar->addAction(QString::fromUtf8(obs_module_text("MagnifierTransition")), [this] {
-			ResetMagnifierImmediateForTransition();
-			if (obs_frontend_preview_program_mode_active())
-				obs_frontend_preview_program_trigger_transition();
-		});
-	magnifierTransitionAction->setToolTip(QString::fromUtf8(obs_module_text("MagnifierTransitionTooltip")));
-	magnifierTransitionAction->setVisible(obs_frontend_preview_program_mode_active());
+
+	auto *sep2 = new QFrame(magnifierToolbar);
+	sep2->setFrameShape(QFrame::VLine);
+	sep2->setFrameShadow(QFrame::Sunken);
+	magLayout->addWidget(sep2);
+
+	magnifierExecuteAction = new QAction(
+		CreateMagnifierExecuteIcon(false), QString::fromUtf8(obs_module_text("MagnifierExecute")), this);
+	magnifierExecuteAction->setCheckable(true);
+	magnifierExecuteAction->setEnabled(false);
+	magnifierExecuteAction->setToolTip(QString::fromUtf8(obs_module_text("MagnifierExecuteTooltip")));
+	connect(magnifierExecuteAction, &QAction::toggled, [this](bool execute) {
+		if (execute && !hasMagnifierRegion) {
+			magnifierExecuteAction->blockSignals(true);
+			magnifierExecuteAction->setChecked(false);
+			magnifierExecuteAction->blockSignals(false);
+			return;
+		}
+		magnifierExecuting = execute && hasMagnifierRegion;
+		magnifierExecuteAction->setText(QString::fromUtf8(
+			obs_module_text(magnifierExecuting ? "MagnifierStop" : "MagnifierExecute")));
+		magnifierExecuteAction->setIcon(CreateMagnifierExecuteIcon(magnifierExecuting));
+		if (magnifierExecuting) {
+			UpdateMagnifierOutput();
+		} else {
+			magnifierZoomSpeed.store((float)zoomSpeedSpin->value());
+			magnifierTargetZoom.store(1.0f);
+		}
+		preview->update();
+	});
+	magnifierExecuteButton = new QToolButton(magnifierToolbar);
+	magnifierExecuteButton->setDefaultAction(magnifierExecuteAction);
+	magnifierExecuteButton->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+	magnifierExecuteButton->setIconSize(QSize(16, 16));
+	magLayout->addWidget(magnifierExecuteButton);
+
+	const bool initialSpotlight =
+		config && obs_data_has_user_value(config, "magnifier_spotlight") &&
+		obs_data_get_bool(config, "magnifier_spotlight");
+	magnifierSpotlight.store(initialSpotlight);
+	magnifierSpotlightAction = new QAction(
+		CreateMagnifierSpotlightIcon(initialSpotlight),
+		QString::fromUtf8(obs_module_text("MagnifierSpotlight")), this);
+	magnifierSpotlightAction->setCheckable(true);
+	magnifierSpotlightAction->setChecked(initialSpotlight);
+	magnifierSpotlightAction->setToolTip(QString::fromUtf8(obs_module_text("MagnifierSpotlightTooltip")));
+	connect(magnifierSpotlightAction, &QAction::toggled, [this](bool enabled) {
+		magnifierSpotlight.store(enabled);
+		magnifierSpotlightAction->setIcon(CreateMagnifierSpotlightIcon(enabled));
+		if (config)
+			obs_data_set_bool(config, "magnifier_spotlight", enabled);
+	});
+	magnifierSpotlightButton = new QToolButton(magnifierToolbar);
+	magnifierSpotlightButton->setDefaultAction(magnifierSpotlightAction);
+	magnifierSpotlightButton->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+	magnifierSpotlightButton->setIconSize(QSize(16, 16));
+	magLayout->addWidget(magnifierSpotlightButton);
+
+	magLayout->addStretch(1);
+	UpdateMagnifierToolbarVisibility();
 
 	connect(toolCombo, &QComboBox::currentIndexChanged, [this] {
 		int tool = toolCombo->currentData().toInt();
@@ -1029,6 +1135,8 @@ DrawDock::DrawDock(QWidget *_parent) : QFrame(_parent), eventFilter(BuildEventFi
 	connect(preview, &OBSQTDisplay::DisplayCreated,
 		[this]() { obs_display_add_draw_callback(preview->GetDisplay(), DrawPreview, this); });
 
+	if (magnifierToolbar)
+		ml->addWidget(magnifierToolbar);
 	ml->addWidget(preview);
 
 	QAction *action = new QAction(this);
@@ -1060,6 +1168,9 @@ DrawDock::~DrawDock()
 	}
 	if (magnifierShapeHotkey != OBS_INVALID_HOTKEY_ID) {
 		obs_hotkey_unregister(magnifierShapeHotkey);
+	}
+	if (magnifierExecuteHotkey != OBS_INVALID_HOTKEY_ID) {
+		obs_hotkey_unregister(magnifierExecuteHotkey);
 	}
 	for (auto i = favoriteToolHotkeys.begin(); i != favoriteToolHotkeys.end(); i++) {
 		obs_hotkey_unregister(i->first);
@@ -1318,21 +1429,155 @@ void DrawDock::ResetMagnifierImmediateForTransition()
 	magnifierDragging = false;
 	magnifierDragMode = MAGNIFIER_DRAG_NONE;
 	hasMagnifierRegion = false;
+	magnifierExecuting = false;
 	magnifierRegion = QRect();
 	magnifierDraftRegion = QRect();
 	magnifierFreehandDraftPoints.clear();
 	magnifierFreehandNormPoints.clear();
 
-	if (magnifierAction && magnifierAction->isChecked()) {
+	if (magnifierExecuteAction) {
+		magnifierExecuteAction->blockSignals(true);
+		magnifierExecuteAction->setChecked(false);
+		magnifierExecuteAction->setEnabled(false);
+		magnifierExecuteAction->setText(QString::fromUtf8(obs_module_text("MagnifierExecute")));
+		magnifierExecuteAction->setIcon(CreateMagnifierExecuteIcon(false));
+		magnifierExecuteAction->blockSignals(false);
+	}
+
+	if (magnifierAction) {
 		magnifierAction->blockSignals(true);
 		magnifierAction->setChecked(false);
+		magnifierAction->setIcon(CreateMagnifierIcon(false));
 		magnifierAction->blockSignals(false);
 	}
 	magnifierSelecting = false;
+	UpdateMagnifierToolbarVisibility();
 	if (preview) {
 		preview->unsetCursor();
 		preview->update();
 	}
+}
+
+void DrawDock::UpdateMagnifierToolbarVisibility()
+{
+	if (magnifierToolbar)
+		magnifierToolbar->setVisible(true);
+}
+
+QIcon DrawDock::CreateMagnifierIcon(bool active) const
+{
+	QPixmap pixmap(32, 32);
+	pixmap.fill(Qt::transparent);
+	QPainter painter(&pixmap);
+	painter.setRenderHint(QPainter::Antialiasing, true);
+	const QColor fg = active ? palette().highlightedText().color() : palette().buttonText().color();
+	painter.setPen(QPen(fg, 2.8, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+	painter.setBrush(Qt::NoBrush);
+
+	// Lens circle
+	painter.drawEllipse(QRectF(4.5, 4.5, 16.0, 16.0));
+	// Plus inside lens
+	painter.setPen(QPen(fg, 2.2, Qt::SolidLine, Qt::RoundCap));
+	painter.drawLine(QPointF(12.5, 9.0), QPointF(12.5, 16.0));
+	painter.drawLine(QPointF(9.0, 12.5), QPointF(16.0, 12.5));
+	// Handle
+	painter.setPen(QPen(fg, 3.2, Qt::SolidLine, Qt::RoundCap));
+	painter.drawLine(QPointF(18.5, 18.5), QPointF(27.0, 27.0));
+	painter.end();
+	return QIcon(pixmap);
+}
+
+QIcon DrawDock::CreateMagnifierExecuteIcon(bool executing) const
+{
+	QPixmap pixmap(32, 32);
+	pixmap.fill(Qt::transparent);
+	QPainter painter(&pixmap);
+	painter.setRenderHint(QPainter::Antialiasing, true);
+	const QColor fg = executing ? palette().highlightedText().color() : palette().buttonText().color();
+	painter.setPen(Qt::NoPen);
+	painter.setBrush(fg);
+
+	if (executing) {
+		painter.drawRoundedRect(QRectF(7.0, 7.0, 18.0, 18.0), 3.0, 3.0);
+	} else {
+		QPolygonF tri;
+		tri << QPointF(8.0, 5.0) << QPointF(26.0, 16.0) << QPointF(8.0, 27.0);
+		painter.drawPolygon(tri);
+	}
+	painter.end();
+	return QIcon(pixmap);
+}
+
+QIcon DrawDock::CreateMagnifierSpotlightIcon(bool active) const
+{
+	QPixmap pixmap(32, 32);
+	pixmap.fill(Qt::transparent);
+	QPainter painter(&pixmap);
+	painter.setRenderHint(QPainter::Antialiasing, true);
+	const QColor fg = active ? palette().highlightedText().color() : palette().buttonText().color();
+	painter.setPen(QPen(fg, 2.4, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+	painter.setBrush(Qt::NoBrush);
+	painter.drawRoundedRect(QRectF(4.0, 6.0, 24.0, 20.0), 3.0, 3.0);
+	painter.setPen(QPen(fg, 2.0));
+	painter.drawEllipse(QRectF(10.0, 10.0, 12.0, 12.0));
+	painter.end();
+	return QIcon(pixmap);
+}
+
+QIcon DrawDock::CreateMagnifierShapeIcon(int shape) const
+{
+	QPixmap pixmap(32, 32);
+	pixmap.fill(Qt::transparent);
+	QPainter painter(&pixmap);
+	painter.setRenderHint(QPainter::Antialiasing, true);
+	const QColor fg = palette().buttonText().color();
+	painter.setPen(QPen(fg, 2.5, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+	painter.setBrush(Qt::NoBrush);
+
+	switch (ClampMagnifierShape(shape)) {
+	case MAGNIFIER_SHAPE_RECTANGLE:
+		painter.drawRect(QRectF(4.0, 7.0, 24.0, 18.0));
+		break;
+	case MAGNIFIER_SHAPE_ROUNDED_RECT:
+		painter.drawRoundedRect(QRectF(4.0, 7.0, 24.0, 18.0), 5.0, 5.0);
+		break;
+	case MAGNIFIER_SHAPE_CIRCLE:
+		painter.drawEllipse(QRectF(5.0, 5.0, 22.0, 22.0));
+		break;
+	case MAGNIFIER_SHAPE_ELLIPSE:
+		painter.drawEllipse(QRectF(3.0, 8.0, 26.0, 16.0));
+		break;
+	case MAGNIFIER_SHAPE_CAPSULE:
+		painter.drawRoundedRect(QRectF(3.0, 9.0, 26.0, 14.0), 7.0, 7.0);
+		break;
+	case MAGNIFIER_SHAPE_DIAMOND: {
+		QPolygonF poly;
+		poly << QPointF(16.0, 4.0) << QPointF(28.0, 16.0) << QPointF(16.0, 28.0) << QPointF(4.0, 16.0);
+		painter.drawPolygon(poly);
+		break;
+	}
+	case MAGNIFIER_SHAPE_HEXAGON: {
+		QPolygonF poly;
+		poly << QPointF(10.0, 5.0) << QPointF(22.0, 5.0) << QPointF(28.0, 16.0) << QPointF(22.0, 27.0)
+		     << QPointF(10.0, 27.0) << QPointF(4.0, 16.0);
+		painter.drawPolygon(poly);
+		break;
+	}
+	case MAGNIFIER_SHAPE_FREEHAND: {
+		QPainterPath path;
+		path.moveTo(7.0, 12.0);
+		path.cubicTo(11.0, 4.0, 23.0, 5.0, 26.0, 12.0);
+		path.cubicTo(28.0, 19.0, 21.0, 28.0, 13.0, 25.0);
+		path.cubicTo(7.0, 23.0, 4.0, 18.0, 7.0, 12.0);
+		painter.drawPath(path);
+		break;
+	}
+	default:
+		painter.drawRect(QRectF(4.0, 7.0, 24.0, 18.0));
+		break;
+	}
+	painter.end();
+	return QIcon(pixmap);
 }
 
 void DrawDock::SyncMagnifierCanvasSize(uint32_t width, uint32_t height)
@@ -1772,6 +2017,8 @@ void DrawDock::DrawMagnifierOutput(void *data)
 	gs_effect_set_float(window->magnifierFactorParam, magnification);
 	if (window->magnifierShapeParam)
 		gs_effect_set_int(window->magnifierShapeParam, shapeType);
+	if (window->magnifierSpotlightParam)
+		gs_effect_set_bool(window->magnifierSpotlightParam, window->magnifierSpotlight.load());
 
 	while (gs_effect_loop(window->magnifierEffect, "Draw"))
 		gs_draw_sprite(window->magnifierSourceTexture, 0, width, height);
@@ -2046,6 +2293,8 @@ bool DrawDock::HandleMouseClickEvent(QMouseEvent *event)
 							magnifierCanvasWidth = canvasW;
 							magnifierCanvasHeight = canvasH;
 							hasMagnifierRegion = true;
+							if (magnifierExecuteAction)
+								magnifierExecuteAction->setEnabled(true);
 							UpdateMagnifierOutput();
 						}
 					}
@@ -2059,6 +2308,8 @@ bool DrawDock::HandleMouseClickEvent(QMouseEvent *event)
 						magnifierCanvasWidth = canvasW;
 						magnifierCanvasHeight = canvasH;
 						hasMagnifierRegion = true;
+						if (magnifierExecuteAction)
+							magnifierExecuteAction->setEnabled(true);
 						UpdateMagnifierOutput();
 					}
 				}
@@ -2667,8 +2918,7 @@ void DrawDock::frontend_event(enum obs_frontend_event event, void *data)
 			window->preview->update();
 	} else if (event == OBS_FRONTEND_EVENT_STUDIO_MODE_ENABLED ||
 		   event == OBS_FRONTEND_EVENT_STUDIO_MODE_DISABLED) {
-		if (window->magnifierTransitionAction)
-			window->magnifierTransitionAction->setVisible(obs_frontend_preview_program_mode_active());
+		window->UpdateMagnifierToolbarVisibility();
 		if (window->preview)
 			window->preview->update();
 	} else if (event == OBS_FRONTEND_EVENT_FINISHED_LOADING) {
@@ -2840,7 +3090,7 @@ void DrawDock::DestroyDrawSource()
 
 void DrawDock::UpdateMagnifierOutput()
 {
-	if (!hasMagnifierRegion || !magnifierAction || !magnifierAction->isChecked())
+	if (!hasMagnifierRegion || !magnifierAction || !magnifierAction->isChecked() || !magnifierExecuting)
 		return;
 	uint32_t width = 1;
 	uint32_t height = 1;
@@ -2907,6 +3157,14 @@ void DrawDock::SaveConfig()
 			obs_data_array_release(magShapeData);
 		}
 	}
+	if (magnifierExecuteHotkey != OBS_INVALID_HOTKEY_ID) {
+		if (obs_data_array_t *magExecData = obs_hotkey_save(magnifierExecuteHotkey)) {
+			obs_data_set_array(config, "magnifier_execute_hotkey", magExecData);
+			obs_data_array_release(magExecData);
+		}
+	}
+	if (magnifierSpotlightAction)
+		obs_data_set_bool(config, "magnifier_spotlight", magnifierSpotlightAction->isChecked());
 
 	obs_data_array_t *tools = obs_data_get_array(config, "tools");
 	size_t count = obs_data_array_count(tools);
@@ -3049,6 +3307,24 @@ void DrawDock::magnifier_shape_hotkey(void *data, obs_hotkey_id id, obs_hotkey_t
 					(window->magnifierShapeCombo->currentIndex() + 1) % window->magnifierShapeCombo->count();
 				window->magnifierShapeCombo->setCurrentIndex(next);
 			}
+		},
+		Qt::AutoConnection);
+}
+
+void DrawDock::magnifier_execute_hotkey(void *data, obs_hotkey_id id, obs_hotkey_t *hotkey, bool pressed)
+{
+	UNUSED_PARAMETER(id);
+	UNUSED_PARAMETER(hotkey);
+	if (!pressed)
+		return;
+	DrawDock *window = static_cast<DrawDock *>(data);
+	if (!window)
+		return;
+	QMetaObject::invokeMethod(
+		window,
+		[window]() {
+			if (window->magnifierExecuteAction && window->magnifierExecuteAction->isEnabled())
+				window->magnifierExecuteAction->trigger();
 		},
 		Qt::AutoConnection);
 }
@@ -3399,8 +3675,7 @@ void DrawDock::PostLoad()
 
 void DrawDock::FinishedLoad()
 {
-	if (magnifierTransitionAction)
-		magnifierTransitionAction->setVisible(obs_frontend_preview_program_mode_active());
+	UpdateMagnifierToolbarVisibility();
 	auto imageIcon = static_cast<QMainWindow *>(obs_frontend_get_main_window())->property("imageIcon").value<QIcon>();
 	imageAction->setIcon(imageIcon);
 	toolCombo->setItemIcon(TOOL_STAMP, imageIcon);
