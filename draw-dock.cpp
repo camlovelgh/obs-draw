@@ -1672,10 +1672,14 @@ void DrawDock::DrawPreview(void *data, uint32_t cx, uint32_t cy)
 	const int shapeType = window->magnifierShapeCombo
 				      ? ClampMagnifierShape(window->magnifierShapeCombo->currentData().toInt())
 				      : MAGNIFIER_SHAPE_RECTANGLE;
-	const bool isCreatingFreehand = window->magnifierDragging && window->magnifierDragMode == MAGNIFIER_DRAG_CREATE &&
+	const bool showSelectionOverlay =
+		window->magnifierAction && window->magnifierAction->isChecked() && !window->magnifierExecuting &&
+		window->magnifierZoom.load() <= 1.001f;
+	const bool isCreatingFreehand = showSelectionOverlay && window->magnifierDragging &&
+					window->magnifierDragMode == MAGNIFIER_DRAG_CREATE &&
 					shapeType == MAGNIFIER_SHAPE_FREEHAND &&
 					window->magnifierFreehandDraftPoints.size() >= 2;
-	if (window->magnifierAction && window->magnifierAction->isChecked()) {
+	if (showSelectionOverlay) {
 		if (window->magnifierDragging && window->magnifierDragMode == MAGNIFIER_DRAG_CREATE &&
 		    window->magnifierDraftRegion.width() >= 2 && window->magnifierDraftRegion.height() >= 2) {
 			activeGuideRegion = window->magnifierDraftRegion;
