@@ -8,6 +8,7 @@ uniform float2 canvas_size;
 uniform float magnification;
 uniform int shape_type;
 uniform bool spotlight_enabled;
+uniform bool camera_zoom;
 
 sampler_state textureSampler {
 	Filter   = Linear;
@@ -79,7 +80,12 @@ float ComputeShapeSdf(float2 uv)
 float4 PSMagnifier(VertData v_in) : TARGET
 {
 	float4 base_color = image.Sample(textureSampler, v_in.uv);
-	float2 zoomed_uv = clamp((v_in.uv - center) / max(magnification, 1.0) + center, float2(0.0, 0.0), float2(1.0, 1.0));
+	float mag = max(magnification, 1.0);
+	float2 half_view = float2(0.5, 0.5) / mag;
+	float2 cam_center = clamp(center, half_view, float2(1.0, 1.0) - half_view);
+	float2 cam_uv = clamp((v_in.uv - float2(0.5, 0.5)) / mag + cam_center, float2(0.0, 0.0), float2(1.0, 1.0));
+	float2 lens_uv = clamp((v_in.uv - center) / mag + center, float2(0.0, 0.0), float2(1.0, 1.0));
+	float2 zoomed_uv = camera_zoom ? cam_uv : lens_uv;
 	float4 zoomed_color = image.Sample(textureSampler, zoomed_uv);
 
 	float2 span = region_max - region_min;

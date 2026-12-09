@@ -13,6 +13,7 @@
 #include <QFontMetrics>
 #include <QGuiApplication>
 #include <QImage>
+#include <QLayout>
 #include <QMainWindow>
 #include <QMenu>
 #include <QPainter>
@@ -33,6 +34,109 @@ OBS_MODULE_AUTHOR("Exeldro");
 OBS_MODULE_USE_DEFAULT_LOCALE("draw-dock", "en-US")
 
 static DrawDock *draw_dock = nullptr;
+
+namespace {
+class MagnifierFlowLayout final : public QLayout {
+public:
+	explicit MagnifierFlowLayout(QWidget *parent = nullptr, int margin = 4, int hSpacing = 5, int vSpacing = 4)
+		: QLayout(parent), m_hSpace(hSpacing), m_vSpace(vSpacing)
+	{
+		setContentsMargins(margin, 3, margin, 3);
+	}
+
+	~MagnifierFlowLayout() override
+	{
+		while (QLayoutItem *item = takeAt(0))
+			delete item;
+	}
+
+	void addItem(QLayoutItem *item) override { m_items.append(item); }
+	Qt::Orientations expandingDirections() const override { return {}; }
+	bool hasHeightForWidth() const override { return true; }
+	int heightForWidth(int width) const override { return doLayout(QRect(0, 0, width, 0), true); }
+	int count() const override { return m_items.size(); }
+	QLayoutItem *itemAt(int index) const override { return m_items.value(index); }
+	QLayoutItem *takeAt(int index) override
+	{
+		if (index >= 0 && index < m_items.size())
+			return m_items.takeAt(index);
+		return nullptr;
+	}
+	QSize minimumSize() const override
+	{
+		QSize size;
+		for (const QLayoutItem *item : m_items)
+			size = size.expandedTo(item->minimumSize());
+		const QMargins m = contentsMargins();
+		size += QSize(m.left() + m.right(), m.top() + m.bottom());
+		return size;
+	}
+	QSize sizeHint() const override
+	{
+		int totalW = 0;
+		int maxH = 0;
+		for (int i = 0; i < m_items.size(); ++i) {
+			const QSize sh = m_items[i]->sizeHint();
+			totalW += sh.width() + (i > 0 ? m_hSpace : 0);
+			maxH = (std::max)(maxH, sh.height());
+		}
+		const QMargins m = contentsMargins();
+		return QSize(totalW + m.left() + m.right(), maxH + m.top() + m.bottom());
+	}
+	void setGeometry(const QRect &rect) override
+	{
+		QLayout::setGeometry(rect);
+		doLayout(rect, false);
+	}
+
+private:
+	int doLayout(const QRect &rect, bool testOnly) const
+	{
+		const QMargins m = contentsMargins();
+		const QRect eff = rect.adjusted(m.left(), m.top(), -m.right(), -m.bottom());
+		struct RowEntry {
+			QLayoutItem *item;
+			QSize size;
+			int x;
+		};
+		QList<RowEntry> row;
+		int x = eff.x();
+		int y = eff.y();
+		int lineHeight = 0;
+
+		auto flushRow = [&]() {
+			if (!testOnly) {
+				for (const RowEntry &e : row) {
+					const int yOff = (lineHeight - e.size.height()) / 2;
+					e.item->setGeometry(QRect(QPoint(e.x, y + yOff), e.size));
+				}
+			}
+			row.clear();
+		};
+
+		for (QLayoutItem *item : m_items) {
+			const QSize sz = item->sizeHint();
+			int nextX = x + sz.width();
+			if (!row.isEmpty() && nextX > eff.right() + 1) {
+				flushRow();
+				x = eff.x();
+				y += lineHeight + m_vSpace;
+				lineHeight = 0;
+				nextX = x + sz.width();
+			}
+			row.append({item, sz, x});
+			x = nextX + m_hSpace;
+			lineHeight = (std::max)(lineHeight, sz.height());
+		}
+		flushRow();
+		return y + lineHeight - rect.y() + m.bottom();
+	}
+
+	QList<QLayoutItem *> m_items;
+	int m_hSpace = 5;
+	int m_vSpace = 4;
+};
+} // namespace
 
 MODULE_EXTERN struct obs_source_info draw_source_info;
 
@@ -228,6 +332,7 @@ DrawDock::DrawDock(QWidget *_parent) : QFrame(_parent), eventFilter(BuildEventFi
 		magnifierFactorParam = gs_effect_get_param_by_name(magnifierEffect, "magnification");
 		magnifierShapeParam = gs_effect_get_param_by_name(magnifierEffect, "shape_type");
 		magnifierSpotlightParam = gs_effect_get_param_by_name(magnifierEffect, "spotlight_enabled");
+		magnifierCameraZoomParam = gs_effect_get_param_by_name(magnifierEffect, "camera_zoom");
 	}
 
 	obs_leave_graphics();
@@ -696,6 +801,13 @@ DrawDock::DrawDock(QWidget *_parent) : QFrame(_parent), eventFilter(BuildEventFi
 		obs_hotkey_load(magnifierExecuteHotkey, magExecHotkeys);
 		obs_data_array_release(magExecHotkeys);
 	}
+	magnifierCameraZoomHotkey = obs_hotkey_register_frontend(
+		"draw_magnifier_camera_zoom", obs_module_text("DrawMagnifierCameraZoom"), magnifier_camera_zoom_hotkey,
+		this);
+	if (obs_data_array_t *magCamHotkeys = obs_data_get_array(config, "magnifier_camera_zoom_hotkey")) {
+		obs_hotkey_load(magnifierCameraZoomHotkey, magCamHotkeys);
+		obs_data_array_release(magCamHotkeys);
+	}
 
 	obs_data_array_t *tools = obs_data_get_array(config, "tools");
 	auto count = obs_data_array_count(tools);
@@ -739,9 +851,8 @@ DrawDock::DrawDock(QWidget *_parent) : QFrame(_parent), eventFilter(BuildEventFi
 		"#magnifierToolbar QToolButton { padding: 3px 8px; border-radius: 4px; border: 1px solid palette(mid); }"
 		"#magnifierToolbar QToolButton:checked { background-color: palette(highlight); color: palette(highlighted-text); border-color: palette(highlight); }"
 		"#magnifierToolbar QToolButton:disabled { opacity: 0.45; }"));
-	auto *magLayout = new QHBoxLayout(magnifierToolbar);
-	magLayout->setContentsMargins(4, 3, 4, 3);
-	magLayout->setSpacing(6);
+	auto *magLayout = new MagnifierFlowLayout(magnifierToolbar, 4, 5, 4);
+	magnifierToolbar->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Minimum);
 
 	magnifierAction = new QAction(CreateMagnifierIcon(false), QString::fromUtf8(obs_module_text("Magnifier")), this);
 	magnifierAction->setCheckable(true);
@@ -938,6 +1049,30 @@ DrawDock::DrawDock(QWidget *_parent) : QFrame(_parent), eventFilter(BuildEventFi
 	magnifierExecuteButton->setIconSize(QSize(16, 16));
 	magLayout->addWidget(magnifierExecuteButton);
 
+	const bool initialCameraZoom =
+		config && obs_data_has_user_value(config, "magnifier_camera_zoom") &&
+		obs_data_get_bool(config, "magnifier_camera_zoom");
+	magnifierCameraZoom.store(initialCameraZoom);
+	magnifierCameraZoomAction = new QAction(
+		CreateMagnifierCameraZoomIcon(initialCameraZoom),
+		QString::fromUtf8(obs_module_text("MagnifierCameraZoom")), this);
+	magnifierCameraZoomAction->setCheckable(true);
+	magnifierCameraZoomAction->setChecked(initialCameraZoom);
+	magnifierCameraZoomAction->setToolTip(QString::fromUtf8(obs_module_text("MagnifierCameraZoomTooltip")));
+	connect(magnifierCameraZoomAction, &QAction::toggled, [this](bool enabled) {
+		magnifierCameraZoom.store(enabled);
+		magnifierCameraZoomAction->setIcon(CreateMagnifierCameraZoomIcon(enabled));
+		if (config)
+			obs_data_set_bool(config, "magnifier_camera_zoom", enabled);
+		UpdateMagnifierOutput();
+		preview->update();
+	});
+	magnifierCameraZoomButton = new QToolButton(magnifierToolbar);
+	magnifierCameraZoomButton->setDefaultAction(magnifierCameraZoomAction);
+	magnifierCameraZoomButton->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+	magnifierCameraZoomButton->setIconSize(QSize(16, 16));
+	magLayout->addWidget(magnifierCameraZoomButton);
+
 	const bool initialSpotlight =
 		config && obs_data_has_user_value(config, "magnifier_spotlight") &&
 		obs_data_get_bool(config, "magnifier_spotlight");
@@ -960,7 +1095,6 @@ DrawDock::DrawDock(QWidget *_parent) : QFrame(_parent), eventFilter(BuildEventFi
 	magnifierSpotlightButton->setIconSize(QSize(16, 16));
 	magLayout->addWidget(magnifierSpotlightButton);
 
-	magLayout->addStretch(1);
 	UpdateMagnifierToolbarVisibility();
 
 	connect(toolCombo, &QComboBox::currentIndexChanged, [this] {
@@ -1193,6 +1327,9 @@ DrawDock::~DrawDock()
 	}
 	if (magnifierExecuteHotkey != OBS_INVALID_HOTKEY_ID) {
 		obs_hotkey_unregister(magnifierExecuteHotkey);
+	}
+	if (magnifierCameraZoomHotkey != OBS_INVALID_HOTKEY_ID) {
+		obs_hotkey_unregister(magnifierCameraZoomHotkey);
 	}
 	for (auto i = favoriteToolHotkeys.begin(); i != favoriteToolHotkeys.end(); i++) {
 		obs_hotkey_unregister(i->first);
@@ -1528,6 +1665,30 @@ QIcon DrawDock::CreateMagnifierExecuteIcon(bool executing) const
 		tri << QPointF(8.0, 5.0) << QPointF(26.0, 16.0) << QPointF(8.0, 27.0);
 		painter.drawPolygon(tri);
 	}
+	painter.end();
+	return QIcon(pixmap);
+}
+
+QIcon DrawDock::CreateMagnifierCameraZoomIcon(bool active) const
+{
+	QPixmap pixmap(32, 32);
+	pixmap.fill(Qt::transparent);
+	QPainter painter(&pixmap);
+	painter.setRenderHint(QPainter::Antialiasing, true);
+	const QColor fg = active ? palette().highlightedText().color() : palette().buttonText().color();
+	painter.setPen(QPen(fg, 2.5, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+	painter.setBrush(Qt::NoBrush);
+	// Outer camera viewfinder brackets
+	painter.drawLine(QPointF(4.0, 11.0), QPointF(4.0, 5.0));
+	painter.drawLine(QPointF(4.0, 5.0), QPointF(10.0, 5.0));
+	painter.drawLine(QPointF(22.0, 5.0), QPointF(28.0, 5.0));
+	painter.drawLine(QPointF(28.0, 5.0), QPointF(28.0, 11.0));
+	painter.drawLine(QPointF(4.0, 21.0), QPointF(4.0, 27.0));
+	painter.drawLine(QPointF(4.0, 27.0), QPointF(10.0, 27.0));
+	painter.drawLine(QPointF(22.0, 27.0), QPointF(28.0, 27.0));
+	painter.drawLine(QPointF(28.0, 27.0), QPointF(28.0, 21.0));
+	// Center target dot / focus box
+	painter.drawRect(QRectF(12.0, 12.0, 8.0, 8.0));
 	painter.end();
 	return QIcon(pixmap);
 }
@@ -2028,6 +2189,8 @@ void DrawDock::DrawMagnifierOutput(void *data)
 		gs_effect_set_int(window->magnifierShapeParam, shapeType);
 	if (window->magnifierSpotlightParam)
 		gs_effect_set_bool(window->magnifierSpotlightParam, window->magnifierSpotlight.load());
+	if (window->magnifierCameraZoomParam)
+		gs_effect_set_bool(window->magnifierCameraZoomParam, window->magnifierCameraZoomEffective.load());
 
 	while (gs_effect_loop(window->magnifierEffect, "Draw"))
 		gs_draw_sprite(window->magnifierSourceTexture, 0, width, height);
@@ -3128,16 +3291,31 @@ void DrawDock::UpdateMagnifierOutput()
 
 	const int shape = magnifierShapeCombo ? ClampMagnifierShape(magnifierShapeCombo->currentData().toInt())
 					      : MAGNIFIER_SHAPE_RECTANGLE;
+	const bool isFullscreenShape = (shape == MAGNIFIER_SHAPE_FULLSCREEN);
+	const bool useCameraZoom = !hasMagnifierRegion || isFullscreenShape || magnifierCameraZoom.load();
 
-	if (!hasMagnifierRegion || shape == MAGNIFIER_SHAPE_FULLSCREEN) {
-		// Full-screen zoom centered on canvas center when Full Screen is chosen or no sub-region was selected.
+	if (useCameraZoom) {
+		float cx = 0.5f;
+		float cy = 0.5f;
+		if (hasMagnifierRegion && !isFullscreenShape) {
+			const MagnifierRect rect{magnifierRegion.left(), magnifierRegion.top(),
+						 magnifierRegion.left() + magnifierRegion.width(),
+						 magnifierRegion.top() + magnifierRegion.height()};
+			if (rect.isValidSelection()) {
+				const MagnifierNormalizedRegion norm =
+					ComputeMagnifierNormalizedRegion(rect, width, height);
+				cx = norm.centerX;
+				cy = norm.centerY;
+			}
+		}
 		magnifierMinX.store(-0.02f);
 		magnifierMinY.store(-0.02f);
 		magnifierMaxX.store(1.02f);
 		magnifierMaxY.store(1.02f);
-		magnifierCenterX.store(0.5f);
-		magnifierCenterY.store(0.5f);
+		magnifierCenterX.store(cx);
+		magnifierCenterY.store(cy);
 		magnifierShapeType.store(MAGNIFIER_SHAPE_RECTANGLE);
+		magnifierCameraZoomEffective.store(true);
 		magnifierTargetZoom.store((float)magnificationSpin->value());
 		magnifierZoomSpeed.store((float)zoomSpeedSpin->value());
 		return;
@@ -3158,6 +3336,7 @@ void DrawDock::UpdateMagnifierOutput()
 	magnifierCenterX.store(norm.centerX);
 	magnifierCenterY.store(norm.centerY);
 	magnifierShapeType.store(shape);
+	magnifierCameraZoomEffective.store(false);
 	magnifierTargetZoom.store((float)magnificationSpin->value());
 	magnifierZoomSpeed.store((float)zoomSpeedSpin->value());
 }
@@ -3206,6 +3385,14 @@ void DrawDock::SaveConfig()
 			obs_data_array_release(magExecData);
 		}
 	}
+	if (magnifierCameraZoomHotkey != OBS_INVALID_HOTKEY_ID) {
+		if (obs_data_array_t *magCamData = obs_hotkey_save(magnifierCameraZoomHotkey)) {
+			obs_data_set_array(config, "magnifier_camera_zoom_hotkey", magCamData);
+			obs_data_array_release(magCamData);
+		}
+	}
+	if (magnifierCameraZoomAction)
+		obs_data_set_bool(config, "magnifier_camera_zoom", magnifierCameraZoomAction->isChecked());
 	if (magnifierSpotlightAction)
 		obs_data_set_bool(config, "magnifier_spotlight", magnifierSpotlightAction->isChecked());
 
@@ -3368,6 +3555,24 @@ void DrawDock::magnifier_execute_hotkey(void *data, obs_hotkey_id id, obs_hotkey
 		[window]() {
 			if (window->magnifierExecuteAction && window->magnifierExecuteAction->isEnabled())
 				window->magnifierExecuteAction->trigger();
+		},
+		Qt::AutoConnection);
+}
+
+void DrawDock::magnifier_camera_zoom_hotkey(void *data, obs_hotkey_id id, obs_hotkey_t *hotkey, bool pressed)
+{
+	UNUSED_PARAMETER(id);
+	UNUSED_PARAMETER(hotkey);
+	if (!pressed)
+		return;
+	DrawDock *window = static_cast<DrawDock *>(data);
+	if (!window)
+		return;
+	QMetaObject::invokeMethod(
+		window,
+		[window]() {
+			if (window->magnifierCameraZoomAction)
+				window->magnifierCameraZoomAction->trigger();
 		},
 		Qt::AutoConnection);
 }

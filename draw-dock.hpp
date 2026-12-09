@@ -45,6 +45,7 @@ private:
 	QWidget *magnifierToolbar = nullptr;
 	QToolButton *magnifierButton = nullptr;
 	QToolButton *magnifierExecuteButton = nullptr;
+	QToolButton *magnifierCameraZoomButton = nullptr;
 	QToolButton *magnifierSpotlightButton = nullptr;
 	QComboBox *drawCombo;
 	QComboBox *toolCombo;
@@ -53,6 +54,7 @@ private:
 	QAction *clearAction;
 	QAction *magnifierAction;
 	QAction *magnifierExecuteAction = nullptr;
+	QAction *magnifierCameraZoomAction = nullptr;
 	QAction *magnifierSpotlightAction = nullptr;
 	QComboBox *magnifierShapeCombo;
 	QDoubleSpinBox *magnificationSpin;
@@ -68,6 +70,7 @@ private:
 	obs_hotkey_id magnifierToggleHotkey = OBS_INVALID_HOTKEY_ID;
 	obs_hotkey_id magnifierShapeHotkey = OBS_INVALID_HOTKEY_ID;
 	obs_hotkey_id magnifierExecuteHotkey = OBS_INVALID_HOTKEY_ID;
+	obs_hotkey_id magnifierCameraZoomHotkey = OBS_INVALID_HOTKEY_ID;
 
 	float zoom = 1.0f;
 	float scrollX = 0.5f;
@@ -95,6 +98,8 @@ private:
 	std::atomic<float> magnifierMaxY{0.5f};
 	std::atomic<int> magnifierShapeType{0};
 	std::atomic<bool> magnifierSpotlight{false};
+	std::atomic<bool> magnifierCameraZoom{false};
+	std::atomic<bool> magnifierCameraZoomEffective{false};
 	std::atomic<float> magnifierZoom{1.0f};
 	std::atomic<float> magnifierTargetZoom{1.0f};
 	std::atomic<float> magnifierZoomSpeed{2.0f};
@@ -108,6 +113,7 @@ private:
 	gs_eparam_t *magnifierFactorParam = nullptr;
 	gs_eparam_t *magnifierShapeParam = nullptr;
 	gs_eparam_t *magnifierSpotlightParam = nullptr;
+	gs_eparam_t *magnifierCameraZoomParam = nullptr;
 	gs_texture_t *magnifierSourceTexture = nullptr;
 	gs_texture_t *magnifierMaskTexture = nullptr;
 	gs_texture_t *magnifierBadgeTexture = nullptr;
@@ -133,6 +139,7 @@ private:
 	void UpdateMagnifierToolbarVisibility();
 	QIcon CreateMagnifierIcon(bool active = false) const;
 	QIcon CreateMagnifierExecuteIcon(bool executing = false) const;
+	QIcon CreateMagnifierCameraZoomIcon(bool active = false) const;
 	QIcon CreateMagnifierSpotlightIcon(bool active = false) const;
 	QIcon CreateMagnifierShapeIcon(int shape) const;
 	void SyncMagnifierCanvasSize(uint32_t width, uint32_t height);
@@ -177,6 +184,7 @@ private:
 	static void magnifier_toggle_hotkey(void *data, obs_hotkey_id id, obs_hotkey_t *hotkey, bool pressed);
 	static void magnifier_shape_hotkey(void *data, obs_hotkey_id id, obs_hotkey_t *hotkey, bool pressed);
 	static void magnifier_execute_hotkey(void *data, obs_hotkey_id id, obs_hotkey_t *hotkey, bool pressed);
+	static void magnifier_camera_zoom_hotkey(void *data, obs_hotkey_id id, obs_hotkey_t *hotkey, bool pressed);
 	static void favorite_tool_hotkey(void *data, obs_hotkey_id id, obs_hotkey_t *hotkey, bool pressed);
 	static void vendor_request_version(obs_data_t *request_data, obs_data_t *response_data, void *);
 	static void vendor_request_clear(obs_data_t *request_data, obs_data_t *response_data, void *);
