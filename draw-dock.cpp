@@ -768,7 +768,13 @@ DrawDock::DrawDock(QWidget *_parent) : QFrame(_parent), eventFilter(BuildEventFi
 		if (enabled) {
 			magnifierZoom.store(1.0f);
 			magnifierTargetZoom.store(1.0f);
-			preview->setCursor(Qt::CrossCursor);
+			const int curShape = magnifierShapeCombo
+						     ? ClampMagnifierShape(magnifierShapeCombo->currentData().toInt())
+						     : MAGNIFIER_SHAPE_RECTANGLE;
+			if (curShape == MAGNIFIER_SHAPE_FULLSCREEN)
+				preview->unsetCursor();
+			else
+				preview->setCursor(Qt::CrossCursor);
 			UpdateMagnifierBadgeTexture();
 			if (draw_source) {
 				obs_mouse_event leaveEvent = {};
@@ -796,6 +802,9 @@ DrawDock::DrawDock(QWidget *_parent) : QFrame(_parent), eventFilter(BuildEventFi
 	magnifierShapeCombo = new QComboBox(magnifierToolbar);
 	magnifierShapeCombo->setSizeAdjustPolicy(QComboBox::AdjustToContents);
 	magnifierShapeCombo->setIconSize(QSize(16, 16));
+	magnifierShapeCombo->addItem(CreateMagnifierShapeIcon(MAGNIFIER_SHAPE_FULLSCREEN),
+				     QString::fromUtf8(obs_module_text("MagnifierFullscreen")),
+				     int(MAGNIFIER_SHAPE_FULLSCREEN));
 	magnifierShapeCombo->addItem(CreateMagnifierShapeIcon(MAGNIFIER_SHAPE_RECTANGLE),
 				     QString::fromUtf8(obs_module_text("MagnifierRectangle")),
 				     int(MAGNIFIER_SHAPE_RECTANGLE));
@@ -821,22 +830,34 @@ DrawDock::DrawDock(QWidget *_parent) : QFrame(_parent), eventFilter(BuildEventFi
 				     QString::fromUtf8(obs_module_text("MagnifierFreehand")),
 				     int(MAGNIFIER_SHAPE_FREEHAND));
 	magnifierShapeCombo->setToolTip(QString::fromUtf8(obs_module_text("MagnifierShapeTooltip")));
-	int initialShape = MAGNIFIER_SHAPE_RECTANGLE;
+	int initialShape = MAGNIFIER_SHAPE_FULLSCREEN;
 	if (config && obs_data_has_user_value(config, "magnifier_shape")) {
 		initialShape = ClampMagnifierShape((int)obs_data_get_int(config, "magnifier_shape"));
 	} else if (config && obs_data_has_user_value(config, "magnifier_ellipse")) {
 		initialShape = obs_data_get_bool(config, "magnifier_ellipse") ? MAGNIFIER_SHAPE_ELLIPSE
 									      : MAGNIFIER_SHAPE_RECTANGLE;
 	}
-	magnifierShapeCombo->setCurrentIndex(initialShape);
-	magnifierShapeType.store(initialShape);
+	const int initialShapeIdx = magnifierShapeCombo->findData(initialShape);
+	magnifierShapeCombo->setCurrentIndex(initialShapeIdx >= 0 ? initialShapeIdx : 0);
+	magnifierShapeType.store(initialShape == MAGNIFIER_SHAPE_FULLSCREEN ? MAGNIFIER_SHAPE_RECTANGLE : initialShape);
 	magLayout->addWidget(magnifierShapeCombo);
 	connect(magnifierShapeCombo, &QComboBox::currentIndexChanged, [this](int) {
 		const int shape = ClampMagnifierShape(magnifierShapeCombo->currentData().toInt());
-		magnifierShapeType.store(shape);
+		magnifierShapeType.store(shape == MAGNIFIER_SHAPE_FULLSCREEN ? MAGNIFIER_SHAPE_RECTANGLE : shape);
 		if (config)
 			obs_data_set_int(config, "magnifier_shape", shape);
-		if (shape == MAGNIFIER_SHAPE_FREEHAND && magnifierFreehandNormPoints.size() < 3 && hasMagnifierRegion) {
+		if (shape == MAGNIFIER_SHAPE_FULLSCREEN) {
+			magnifierDragging = false;
+			magnifierDragMode = MAGNIFIER_DRAG_NONE;
+			hasMagnifierRegion = false;
+			magnifierRegion = QRect();
+			magnifierDraftRegion = QRect();
+			magnifierFreehandDraftPoints.clear();
+			magnifierFreehandNormPoints.clear();
+			if (preview)
+				preview->unsetCursor();
+		} else if (shape == MAGNIFIER_SHAPE_FREEHAND && magnifierFreehandNormPoints.size() < 3 &&
+			   hasMagnifierRegion) {
 			magnifierFreehandNormPoints = {QPointF(0.0, 0.0), QPointF(1.0, 0.0), QPointF(1.0, 1.0),
 						       QPointF(0.0, 1.0)};
 			RebuildFreehandMaskTexture();
@@ -1308,7 +1329,9 @@ int DrawDock::GetMagnifierHandleTolerance() const
 
 void DrawDock::UpdateMagnifierHoverCursor(int sourceX, int sourceY, bool inBounds)
 {
-	if (!magnifierSelecting) {
+	const int shape = magnifierShapeCombo ? ClampMagnifierShape(magnifierShapeCombo->currentData().toInt())
+					      : MAGNIFIER_SHAPE_RECTANGLE;
+	if (!magnifierSelecting || shape == MAGNIFIER_SHAPE_FULLSCREEN) {
 		preview->unsetCursor();
 		return;
 	}
@@ -1536,6 +1559,16 @@ QIcon DrawDock::CreateMagnifierShapeIcon(int shape) const
 	painter.setBrush(Qt::NoBrush);
 
 	switch (ClampMagnifierShape(shape)) {
+	case MAGNIFIER_SHAPE_FULLSCREEN:
+		painter.drawLine(QPointF(4.0, 11.0), QPointF(4.0, 5.0));
+		painter.drawLine(QPointF(4.0, 5.0), QPointF(10.0, 5.0));
+		painter.drawLine(QPointF(22.0, 5.0), QPointF(28.0, 5.0));
+		painter.drawLine(QPointF(28.0, 5.0), QPointF(28.0, 11.0));
+		painter.drawLine(QPointF(4.0, 21.0), QPointF(4.0, 27.0));
+		painter.drawLine(QPointF(4.0, 27.0), QPointF(10.0, 27.0));
+		painter.drawLine(QPointF(22.0, 27.0), QPointF(28.0, 27.0));
+		painter.drawLine(QPointF(28.0, 27.0), QPointF(28.0, 21.0));
+		break;
 	case MAGNIFIER_SHAPE_RECTANGLE:
 		painter.drawRect(QRectF(4.0, 7.0, 24.0, 18.0));
 		break;
@@ -1674,8 +1707,8 @@ void DrawDock::DrawPreview(void *data, uint32_t cx, uint32_t cy)
 				      ? ClampMagnifierShape(window->magnifierShapeCombo->currentData().toInt())
 				      : MAGNIFIER_SHAPE_RECTANGLE;
 	const bool showSelectionOverlay =
-		window->magnifierAction && window->magnifierAction->isChecked() && !window->magnifierExecuting &&
-		window->magnifierZoom.load() <= 1.001f;
+		window->magnifierAction && window->magnifierAction->isChecked() &&
+		shapeType != MAGNIFIER_SHAPE_FULLSCREEN;
 	const bool isCreatingFreehand = showSelectionOverlay && window->magnifierDragging &&
 					window->magnifierDragMode == MAGNIFIER_DRAG_CREATE &&
 					shapeType == MAGNIFIER_SHAPE_FREEHAND &&
@@ -1741,36 +1774,7 @@ void DrawDock::DrawPreview(void *data, uint32_t cx, uint32_t cy)
 		gs_blend_state_push();
 		gs_blend_function(GS_BLEND_SRCALPHA, GS_BLEND_INVSRCALPHA);
 
-		// 1. Subtle outside dim overlay in dock when an active region exists
-		if (activeGuideRegion.width() >= 2 && activeGuideRegion.height() >= 2) {
-			vec4 dimColor;
-			vec4_set(&dimColor, 0.0f, 0.0f, 0.0f, 0.30f);
-			gs_effect_set_vec4(color, &dimColor);
-			gs_technique_begin(technique);
-			gs_technique_begin_pass(technique, 0);
-			gs_matrix_push();
-			gs_matrix_identity();
-			gs_load_vertexbuffer(window->box);
-			auto drawRectQuad = [](float rx, float ry, float rw, float rh) {
-				if (rw <= 0.0f || rh <= 0.0f)
-					return;
-				gs_matrix_push();
-				gs_matrix_translate3f(rx, ry, 0.0f);
-				gs_matrix_scale3f(rw, rh, 1.0f);
-				gs_draw(GS_TRISTRIP, 0, 0);
-				gs_matrix_pop();
-			};
-			drawRectQuad(0.0f, 0.0f, float(sourceCX), top);
-			drawRectQuad(0.0f, bottom, float(sourceCX), float(sourceCY) - bottom);
-			drawRectQuad(0.0f, top, left, bottom - top);
-			drawRectQuad(right, top, float(sourceCX) - right, bottom - top);
-			gs_load_vertexbuffer(nullptr);
-			gs_matrix_pop();
-			gs_technique_end_pass(technique);
-			gs_technique_end(technique);
-		}
-
-		// 2. Shape selection outline (dock-only)
+		// 1. Shape selection outline (dock-only, shown only while actively dragging)
 		vec4 selectionColor;
 		vec4_set(&selectionColor, 1.0f, 0.28f, 0.06f, 1.0f);
 		gs_effect_set_vec4(color, &selectionColor);
@@ -2235,6 +2239,11 @@ bool DrawDock::HandleMouseClickEvent(QMouseEvent *event)
 		int sourceY = 0;
 		const int shape = magnifierShapeCombo ? ClampMagnifierShape(magnifierShapeCombo->currentData().toInt())
 						      : MAGNIFIER_SHAPE_RECTANGLE;
+		if (shape == MAGNIFIER_SHAPE_FULLSCREEN) {
+			magnifierDragging = false;
+			magnifierDragMode = MAGNIFIER_DRAG_NONE;
+			return true;
+		}
 		if (!mouseUp) {
 			if (GetMagnifierRelativeXY(event->pos().x(), event->pos().y(), sourceX, sourceY, false)) {
 				magnifierStart = QPoint(sourceX, sourceY);
@@ -2526,13 +2535,26 @@ bool DrawDock::HandleMouseMoveEvent(QMouseEvent *event)
 	if (tabletActive) {
 		return false;
 	}
+	const QEvent::Type eventType = event->type();
+	const bool isMouseMove = eventType == QEvent::MouseMove;
+	const bool isLeave = eventType == QEvent::Leave;
+	const QPoint localPos =
+		isMouseMove ? event->pos() : (preview ? preview->mapFromGlobal(QCursor::pos()) : QPoint());
+
 	if (magnifierSelecting) {
 		const int shape = magnifierShapeCombo ? ClampMagnifierShape(magnifierShapeCombo->currentData().toInt())
 						      : MAGNIFIER_SHAPE_RECTANGLE;
-		if (magnifierDragging && (event->buttons() & Qt::LeftButton)) {
+		if (shape == MAGNIFIER_SHAPE_FULLSCREEN) {
+			magnifierDragging = false;
+			magnifierDragMode = MAGNIFIER_DRAG_NONE;
+			if (preview)
+				preview->unsetCursor();
+			return true;
+		}
+		if (isMouseMove && magnifierDragging && (event->buttons() & Qt::LeftButton)) {
 			int sourceX = 0;
 			int sourceY = 0;
-			if (GetMagnifierRelativeXY(event->pos().x(), event->pos().y(), sourceX, sourceY, true)) {
+			if (GetMagnifierRelativeXY(localPos.x(), localPos.y(), sourceX, sourceY, true)) {
 				uint32_t canvasW = 1;
 				uint32_t canvasH = 1;
 				GetCanvasDimensions(canvasW, canvasH);
@@ -2583,25 +2605,26 @@ bool DrawDock::HandleMouseMoveEvent(QMouseEvent *event)
 			}
 			return true;
 		}
-		if (event->buttons() == Qt::LeftButton && event->modifiers().testFlag(Qt::ControlModifier)) {
+		if (isMouseMove && event->buttons() == Qt::LeftButton &&
+		    event->modifiers().testFlag(Qt::ControlModifier)) {
 			QSize size = preview->size() * preview->devicePixelRatioF();
 			if (size.width() > 0 && size.height() > 0) {
-				scrollX = std::clamp(scrollX - float(event->pos().x() - scrollingFromX) / size.width(),
+				scrollX = std::clamp(scrollX - float(localPos.x() - scrollingFromX) / size.width(),
 						     0.0f, 1.0f);
-				scrollY = std::clamp(scrollY - float(event->pos().y() - scrollingFromY) / size.height(),
+				scrollY = std::clamp(scrollY - float(localPos.y() - scrollingFromY) / size.height(),
 						     0.0f, 1.0f);
 			}
-			scrollingFromX = event->pos().x();
-			scrollingFromY = event->pos().y();
+			scrollingFromX = localPos.x();
+			scrollingFromY = localPos.y();
 			return true;
 		}
-		if (event->type() == QEvent::Leave) {
+		if (isLeave) {
 			preview->setCursor(Qt::CrossCursor);
 		} else {
 			int hoverX = 0;
 			int hoverY = 0;
 			const bool hoverIn =
-				GetMagnifierRelativeXY(event->pos().x(), event->pos().y(), hoverX, hoverY, false);
+				GetMagnifierRelativeXY(localPos.x(), localPos.y(), hoverX, hoverY, false);
 			UpdateMagnifierHoverCursor(hoverX, hoverY, hoverIn);
 		}
 		if (draw_source) {
@@ -2610,11 +2633,11 @@ bool DrawDock::HandleMouseMoveEvent(QMouseEvent *event)
 		}
 		return true;
 	}
-	if (event->buttons() == Qt::LeftButton && event->modifiers().testFlag(Qt::ControlModifier)) {
+	if (isMouseMove && event->buttons() == Qt::LeftButton && event->modifiers().testFlag(Qt::ControlModifier)) {
 
 		QSize size = preview->size() * preview->devicePixelRatioF();
-		scrollX -= float(event->pos().x() - scrollingFromX) / size.width();
-		scrollY -= float(event->pos().y() - scrollingFromY) / size.height();
+		scrollX -= float(localPos.x() - scrollingFromX) / size.width();
+		scrollY -= float(localPos.y() - scrollingFromY) / size.height();
 		if (scrollX < 0.0f) {
 			scrollX = 0.0;
 		}
@@ -2627,17 +2650,17 @@ bool DrawDock::HandleMouseMoveEvent(QMouseEvent *event)
 		if (scrollY > 1.0f) {
 			scrollY = 1.0f;
 		}
-		scrollingFromX = event->pos().x();
-		scrollingFromY = event->pos().y();
+		scrollingFromX = localPos.x();
+		scrollingFromY = localPos.y();
 	}
 
 	struct obs_mouse_event mouseEvent = {};
 
-	bool mouseLeave = event->type() == QEvent::Leave;
+	bool mouseLeave = isLeave;
 
 	if (!mouseLeave) {
-		mouseEvent.modifiers = TranslateQtMouseEventModifiers(event);
-		mouseLeave = !GetSourceRelativeXY(event->pos().x(), event->pos().y(), mouseEvent.x, mouseEvent.y);
+		mouseEvent.modifiers = isMouseMove ? TranslateQtMouseEventModifiers(event) : 0;
+		mouseLeave = !GetSourceRelativeXY(localPos.x(), localPos.y(), mouseEvent.x, mouseEvent.y);
 	}
 
 	move_event ce{mouseEvent.x, mouseEvent.y, mouseEvent.modifiers, mouseLeave, nullptr};
@@ -3103,8 +3126,11 @@ void DrawDock::UpdateMagnifierOutput()
 	magnifierCanvasWidth = width;
 	magnifierCanvasHeight = height;
 
-	if (!hasMagnifierRegion) {
-		// Full-screen zoom centered on canvas center when no sub-region was selected.
+	const int shape = magnifierShapeCombo ? ClampMagnifierShape(magnifierShapeCombo->currentData().toInt())
+					      : MAGNIFIER_SHAPE_RECTANGLE;
+
+	if (!hasMagnifierRegion || shape == MAGNIFIER_SHAPE_FULLSCREEN) {
+		// Full-screen zoom centered on canvas center when Full Screen is chosen or no sub-region was selected.
 		magnifierMinX.store(-0.02f);
 		magnifierMinY.store(-0.02f);
 		magnifierMaxX.store(1.02f);
@@ -3124,8 +3150,6 @@ void DrawDock::UpdateMagnifierOutput()
 		return;
 
 	const MagnifierNormalizedRegion norm = ComputeMagnifierNormalizedRegion(rect, width, height);
-	const int shape = magnifierShapeCombo ? ClampMagnifierShape(magnifierShapeCombo->currentData().toInt())
-					      : MAGNIFIER_SHAPE_RECTANGLE;
 
 	magnifierMinX.store(norm.minX);
 	magnifierMinY.store(norm.minY);
