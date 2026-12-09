@@ -760,7 +760,7 @@ DrawDock::DrawDock(QWidget *_parent) : QFrame(_parent), eventFilter(BuildEventFi
 		if (magnifierExecuteAction) {
 			magnifierExecuteAction->blockSignals(true);
 			magnifierExecuteAction->setChecked(false);
-			magnifierExecuteAction->setEnabled(false);
+			magnifierExecuteAction->setEnabled(enabled);
 			magnifierExecuteAction->setText(QString::fromUtf8(obs_module_text("MagnifierExecute")));
 			magnifierExecuteAction->setIcon(CreateMagnifierExecuteIcon(false));
 			magnifierExecuteAction->blockSignals(false);
@@ -892,13 +892,14 @@ DrawDock::DrawDock(QWidget *_parent) : QFrame(_parent), eventFilter(BuildEventFi
 	magnifierExecuteAction->setEnabled(false);
 	magnifierExecuteAction->setToolTip(QString::fromUtf8(obs_module_text("MagnifierExecuteTooltip")));
 	connect(magnifierExecuteAction, &QAction::toggled, [this](bool execute) {
-		if (execute && !hasMagnifierRegion) {
+		const bool canExecute = magnifierAction && magnifierAction->isChecked();
+		if (execute && !canExecute) {
 			magnifierExecuteAction->blockSignals(true);
 			magnifierExecuteAction->setChecked(false);
 			magnifierExecuteAction->blockSignals(false);
 			return;
 		}
-		magnifierExecuting = execute && hasMagnifierRegion;
+		magnifierExecuting = execute && canExecute;
 		magnifierExecuteAction->setText(QString::fromUtf8(
 			obs_module_text(magnifierExecuting ? "MagnifierStop" : "MagnifierExecute")));
 		magnifierExecuteAction->setIcon(CreateMagnifierExecuteIcon(magnifierExecuting));
@@ -3094,13 +3095,27 @@ void DrawDock::DestroyDrawSource()
 
 void DrawDock::UpdateMagnifierOutput()
 {
-	if (!hasMagnifierRegion || !magnifierAction || !magnifierAction->isChecked() || !magnifierExecuting)
+	if (!magnifierAction || !magnifierAction->isChecked() || !magnifierExecuting)
 		return;
 	uint32_t width = 1;
 	uint32_t height = 1;
 	GetCanvasDimensions(width, height);
 	magnifierCanvasWidth = width;
 	magnifierCanvasHeight = height;
+
+	if (!hasMagnifierRegion) {
+		// Full-screen zoom centered on canvas center when no sub-region was selected.
+		magnifierMinX.store(-0.02f);
+		magnifierMinY.store(-0.02f);
+		magnifierMaxX.store(1.02f);
+		magnifierMaxY.store(1.02f);
+		magnifierCenterX.store(0.5f);
+		magnifierCenterY.store(0.5f);
+		magnifierShapeType.store(MAGNIFIER_SHAPE_RECTANGLE);
+		magnifierTargetZoom.store((float)magnificationSpin->value());
+		magnifierZoomSpeed.store((float)zoomSpeedSpin->value());
+		return;
+	}
 
 	const MagnifierRect rect{magnifierRegion.left(), magnifierRegion.top(),
 				 magnifierRegion.left() + magnifierRegion.width(),
